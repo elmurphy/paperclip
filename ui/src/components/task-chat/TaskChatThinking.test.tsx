@@ -75,6 +75,24 @@ describe("TaskChatThinking initial open state (MUR-1546)", () => {
     expect(container.querySelector(".task-chat-expanded-line-wrap")).not.toBeNull();
   });
 
+  it("MUR-1546: live non-retained streaming thinking starts closed even when collapsed is false (legacy adapters unchanged)", () => {
+    render(streaming({ collapsed: false }));
+    const button = container.querySelector("button[aria-expanded]");
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      container.querySelector('[data-testid="task-chat-thinking-preview"]'),
+    ).not.toBeNull();
+    expect(container.querySelector(".task-chat-expanded-line-wrap")).toBeNull();
+  });
+
+  it("MUR-1546: the same live item marked retained starts open with the body rendered", () => {
+    render(streaming({ collapsed: false, retained: true }));
+    const button = container.querySelector("button[aria-expanded]");
+    expect(button?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".task-chat-expanded-line-wrap")).not.toBeNull();
+    expect(container.textContent).toContain("Weighing the ipRateLimit");
+  });
+
   it("renders settled reasoning text unconditionally (no fold)", () => {
     render(
       streaming({ streaming: false, collapsed: true }),
