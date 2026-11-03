@@ -143,8 +143,17 @@ interface HeldSelfTalk {
  * Message boundaries are the `selfTalk` gaps: the transcript tail clears it
  * between assistant messages (tool calls / thinking in between), so a
  * defined→undefined→defined sequence marks a new update.
+ *
+ * Progress-retaining runs (pi_local, MUR-1546) pass `retain`: the finished
+ * line is NOT cleared by the dwell timer — the latest progress text stays
+ * until the next update replaces it or the run ends (the settled item then
+ * owns the text). Swap pacing is unchanged for every run.
  */
-function useHeldSelfTalk(selfTalk: string | undefined, live: boolean): HeldSelfTalk | null {
+function useHeldSelfTalk(
+  selfTalk: string | undefined,
+  live: boolean,
+  retain = false,
+): HeldSelfTalk | null {
   const [line, setLine] = useState<HeldSelfTalk | null>(null);
   const lineRef = useRef<HeldSelfTalk | null>(line);
   const pendingRef = useRef<string | null>(null);
@@ -168,9 +177,12 @@ function useHeldSelfTalk(selfTalk: string | undefined, live: boolean): HeldSelfT
     };
     // Held past the dwell with nothing queued: slide the line out of the 1lh
     // viewport (--motion-line-scroll) and unmount it back to the empty slot.
+    // Retained runs never schedule the leave (MUR-1546): the finished line
+    // stays until the next update swaps it in or the run ends.
     const scheduleLeave = () => {
       clear(leaveTimerRef);
       clear(exitTimerRef);
+      if (retain) return;
       leaveTimerRef.current = window.setTimeout(() => {
         leaveTimerRef.current = null;
         // A queued update's swap timer fires no later than this — let the
@@ -235,7 +247,7 @@ function useHeldSelfTalk(selfTalk: string | undefined, live: boolean): HeldSelfT
         if (text != null) swapIn(text, tailRef.current != null);
       }, delay);
     }
-  }, [selfTalk, live]);
+  }, [selfTalk, live, retain]);
 
   useEffect(
     () => () => {
@@ -293,7 +305,11 @@ export function TaskChatStatusPill({
   const awaiting = item.status === "awaiting_approval";
   const live = item.status === "running" || item.status === "working";
   const liveElapsedMs = useLiveElapsedMs(item.startedAtMs, live);
-  const heldSelfTalk = useHeldSelfTalk(live ? item.selfTalk : undefined, live);
+  const heldSelfTalk = useHeldSelfTalk(
+    live ? item.selfTalk : undefined,
+    live,
+    item.retainProgress === true,
+  );
   const elapsed = elapsedLabel(item.elapsedMs);
 
   if (live) {

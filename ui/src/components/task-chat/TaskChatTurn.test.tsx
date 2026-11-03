@@ -387,6 +387,71 @@ describe("TaskChatTurn", () => {
     ).toBe("true");
   });
 
+  it("a settled turn with retained content starts open without a click (MUR-1546)", () => {
+    const retainedPhase: TaskChatTurnChildItem = {
+      id: "commentary-1:phase",
+      kind: "activity_phase",
+      interstitial: {
+        id: "commentary-1",
+        kind: "message",
+        author: "agent",
+        text: "Saving both files via the API.",
+        interstitial: true,
+        retained: true,
+      },
+      items: [],
+      summary: "No tool activity",
+      active: false,
+    };
+    const retainedThinkingPhase: TaskChatTurnChildItem = {
+      id: "reasoning:phase",
+      kind: "activity_phase",
+      items: [
+        {
+          id: "reasoning-1",
+          kind: "thinking",
+          lines: ["Considering the ipRateLimit helper."],
+          collapsed: false,
+          retained: true,
+        },
+      ],
+      summary: "Thought",
+      active: false,
+    };
+    renderTurn({ ...SETTLED, items: [retainedPhase, retainedThinkingPhase] });
+    expect(fold()?.getAttribute("data-folded")).toBe("false");
+    expect(fold()?.textContent).toContain("commentary-1:phase");
+    // Manual collapse still works.
+    flushSync(() => summaryBtn()!.click());
+    expect(fold()?.getAttribute("data-folded")).toBe("true");
+  });
+
+  it("a settled turn with only non-retained content stays folded (MUR-1546)", () => {
+    const legacyPhase: TaskChatTurnChildItem = {
+      id: "commentary-1:phase",
+      kind: "activity_phase",
+      interstitial: {
+        id: "commentary-1",
+        kind: "message",
+        author: "agent",
+        text: "Transient progress.",
+        interstitial: true,
+      },
+      items: [
+        {
+          id: "reasoning-1",
+          kind: "thinking",
+          lines: ["Considering the ipRateLimit helper."],
+          collapsed: true,
+        },
+      ],
+      summary: "Thought",
+      active: false,
+    };
+    renderTurn({ ...SETTLED, items: [legacyPhase] });
+    expect(fold()?.getAttribute("data-folded")).toBe("true");
+  });
+
   it("a headerless live turn renders expanded with no summary line", () => {
     renderTurn({ ...SETTLED, settled: false });
     expect(summaryBtn()).toBeNull();

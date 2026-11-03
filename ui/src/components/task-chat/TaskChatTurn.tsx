@@ -27,6 +27,19 @@ interface TaskChatTurnProps {
   leading?: ReactNode;
 }
 
+/** True when any phase child is retained progress text or reasoning (MUR-1546). */
+function settledTurnHasRetainedContent(item: TaskChatTurnItem): boolean {
+  return item.items.some(
+    (child) =>
+      child.kind === "activity_phase" &&
+      (child.interstitial?.retained === true ||
+        child.items.some(
+          (grandChild) =>
+            grandChild.kind === "thinking" && grandChild.retained === true,
+        )),
+  );
+}
+
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
 export function turnSummaryMetrics(
   summary: TaskChatTurnItem["summary"],
@@ -153,9 +166,13 @@ export function TaskChatTurn({
       ? item.items.filter((child) => !persistentItemIds.has(child.id))
       : item.items;
   // Parent-row live turns and settled turns start as their one-line header;
-  // only the headerless legacy live turn starts expanded.
+  // only the headerless legacy live turn starts expanded. Settled turns from
+  // progress-retaining adapters (pi_local, MUR-1546) start expanded so their
+  // retained progress text and thinking stay readable without a click.
   const [open, setOpen] = useState(
-    () => !item.settled && item.liveStatus == null,
+    () =>
+      (!item.settled && item.liveStatus == null) ||
+      (item.settled && settledTurnHasRetainedContent(item)),
   );
   // Historical folds can contain thousands of tool/reasoning rows. Mount them
   // on first inspection, then retain them for closing motion and child state.

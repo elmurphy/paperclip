@@ -145,3 +145,96 @@ describe("TaskChatActivityPhase", () => {
     flushSync(() => root.unmount());
   });
 });
+
+describe("TaskChatActivityPhase retained reasoning (MUR-1546)", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("auto-opens a settled phase holding retained thinking without a click, manual collapse wins", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const memory = new Map<string, boolean>();
+    flushSync(() =>
+      root.render(
+        <TaskChatExpansionState.Provider value={memory}>
+          <TaskChatActivityPhase
+            autoOpen={false}
+            item={{
+              id: "phase-retained",
+              kind: "activity_phase",
+              active: false,
+              summary: "Thought",
+              items: [
+                {
+                  id: "thought-1",
+                  kind: "thinking",
+                  lines: ["Retained reasoning line."],
+                  collapsed: false,
+                  retained: true,
+                },
+              ],
+            }}
+            renderChild={(child) => <span>{child.id}</span>}
+          />
+        </TaskChatExpansionState.Provider>,
+      ),
+    );
+    expect(
+      container
+        .querySelector('[data-testid="task-chat-phase-summary"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      container.querySelector('[data-testid="task-chat-phase-children"]')
+        ?.textContent,
+    ).toContain("thought-1");
+    flushSync(() =>
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="task-chat-phase-summary"]')!
+        .click(),
+    );
+    expect(
+      container
+        .querySelector('[data-testid="task-chat-phase-summary"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    flushSync(() => root.unmount());
+  });
+
+  it("stays collapsed for non-retained settled thinking (unchanged)", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    flushSync(() =>
+      root.render(
+        <TaskChatActivityPhase
+          autoOpen={false}
+          item={{
+            id: "phase-legacy",
+            kind: "activity_phase",
+            active: false,
+            summary: "Thought",
+            items: [
+              {
+                id: "thought-1",
+                kind: "thinking",
+                lines: ["Legacy reasoning line."],
+                collapsed: true,
+              },
+            ],
+          }}
+          renderChild={(child) => <span>{child.id}</span>}
+        />,
+      ),
+    );
+    expect(
+      container
+        .querySelector('[data-testid="task-chat-phase-summary"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(container.querySelector('[data-testid="task-chat-phase-children"]')).toBeNull();
+    flushSync(() => root.unmount());
+  });
+});

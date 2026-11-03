@@ -55,6 +55,7 @@ import {
   settledRunChildren,
   splitTranscriptAtAnchors,
   transcriptToTaskChatItems,
+  isProgressRetainingAdapter,
   type SettledTurnMergeMeta,
 } from "@/components/task-chat/transcript-adapter";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
@@ -1566,6 +1567,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runId: source.id,
         agentName: meta?.agentName,
         running: false,
+        retainProgress: isProgressRetainingAdapter(source.adapterType),
       });
       const sourceHasPendingAttention = (interactions ?? []).some(
         (interaction) =>
@@ -1873,6 +1875,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           runId: source.id,
           agentName: meta?.agentName,
           running: false,
+          retainProgress: isProgressRetainingAdapter(source.adapterType),
         });
         const parsed =
           source.id === planDocumentSourceRunId && planTurnItem
@@ -2022,6 +2025,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             runId: liveRun.id,
             agentName: liveRun.agentName,
             running: false,
+            retainProgress: isProgressRetainingAdapter(liveRun.adapterType),
           });
           const parsed =
             liveRun.id === planDocumentSourceRunId && planTurnItem
@@ -2345,6 +2349,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runId: tailRunId,
         agentName: tailAgentName,
         running: tailStreaming,
+        retainProgress: isProgressRetainingAdapter(tailRunSource?.adapterType),
       });
       return tailPlanItem
         ? embedPlanDocumentAtWriteBoundary(parsed, tailPlanItem)

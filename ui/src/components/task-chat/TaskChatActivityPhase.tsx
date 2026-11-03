@@ -47,6 +47,11 @@ export function TaskChatActivityPhase({
 }) {
   const shouldAutoOpen =
     defaultOpen ||
+    // Retained reasoning (MUR-1546) opens the phase without a click so
+    // pi_local thinking stays readable after the turn; manual collapse wins.
+    item.items.some(
+      (child) => child.kind === "thinking" && child.retained === true,
+    ) ||
     (autoOpen &&
       (item.active ||
       item.items.some(

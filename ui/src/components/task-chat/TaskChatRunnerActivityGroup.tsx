@@ -265,7 +265,9 @@ function ExpandedActivity({
 }) {
   const [open, setOpen] = useTaskChatExpansion(
     `runner-detail:${item.id}`,
-    false,
+    // Retained reasoning (MUR-1546) starts expanded so pi_local thinking is
+    // readable without a click; the row toggle still collapses it manually.
+    item.kind === "thinking" && item.retained === true,
   );
   const detailId = useId();
   const expandable = hasActivityDetails(item);
@@ -314,7 +316,13 @@ export function TaskChatRunnerActivityGroup({
 }) {
   const [expanded, setExpanded] = useTaskChatExpansion(
     item.id,
-    defaultExpanded,
+    // A phase holding retained reasoning (MUR-1546) starts expanded so
+    // pi_local thinking stays readable after the turn; the toggle still
+    // collapses it manually.
+    defaultExpanded ||
+      item.items.some(
+        (activity) => activity.kind === "thinking" && activity.retained === true,
+      ),
   );
   const historyId = useId();
   const activities = item.items.filter(
