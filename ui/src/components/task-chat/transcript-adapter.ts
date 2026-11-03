@@ -568,6 +568,25 @@ interface TranscriptAdapterOptions {
   agentName?: string;
   /** True while the run is still in flight (drives streaming cursors). */
   running: boolean;
+  /**
+   * Progress-retaining adapters (pi_local, MUR-1546): interstitial progress
+   * text and reasoning stay readable after the turn — messages carry
+   * `retained`, thinking renders expanded (`collapsed: false`, `retained`).
+   * Absent/false keeps the legacy presentation byte-for-byte.
+   */
+  retainProgress?: boolean;
+}
+
+/**
+ * Adapters whose channel-less text is progress narration rather than the
+ * durable reply (pi_local / GLM-style progress lines). For those runs the
+ * thread keeps progress text and thinking readable after the turn settles
+ * (MUR-1542 option B). Every other adapter keeps today's behavior.
+ */
+export function isProgressRetainingAdapter(
+  adapterType: string | null | undefined,
+): boolean {
+  return adapterType === "pi_local";
 }
 
 /**
@@ -577,7 +596,7 @@ interface TranscriptAdapterOptions {
  */
 export function transcriptToTaskChatItems(
   entries: readonly TranscriptEntry[],
-  { runId, agentName, running }: TranscriptAdapterOptions,
+  { runId, agentName, running, retainProgress = false }: TranscriptAdapterOptions,
 ): TaskChatItem[] {
   const items: TaskChatItem[] = [];
   const toolIndexById = new Map<string, number>();
@@ -654,8 +673,11 @@ export function transcriptToTaskChatItems(
             lines: entry.text ? entry.text.split("\n") : [],
             streaming: running && entry.lifecycle !== "completed",
             // Settled history folds its thinking behind the header (v7);
-            // the in-flight run streams it expanded.
-            collapsed: !running,
+            // the in-flight run streams it expanded. Progress-retaining
+            // adapters keep it expanded (and marked retained) after the
+            // turn so reasoning stays readable (MUR-1546).
+            collapsed: retainProgress ? false : !running,
+            ...(retainProgress ? { retained: true } : {}),
             channel: entry.channel,
             lifecycleOnly,
             transcriptIndex: i,
@@ -703,8 +725,11 @@ export function transcriptToTaskChatItems(
             streaming: running,
             // Explicit final-answer items stream durably. Unclassified text
             // remains transient for backwards compatibility and fail-closed
-            // handling of a delta whose start metadata was missed.
+            // handling of a delta whose start metadata was missed. Progress-
+            // retaining adapters keep that transient text as `retained` so it
+            // renders instead of vanishing after the turn (MUR-1546).
             interstitial: channel !== "final",
+            ...(retainProgress && channel !== "final" ? { retained: true } : {}),
             atMs: Number.isFinite(atMs) ? atMs : undefined,
             transcriptIndex: i,
           });

@@ -450,6 +450,36 @@ describe("TaskChatBubble interstitial self-talk (PAP-357)", () => {
     expect(container.querySelector('[data-testid="task-chat-agent-avatar"]')).not.toBeNull();
     expect(container.textContent).toContain("CEO");
   });
+
+  it("renders a retained interstitial as a normal agent bubble (MUR-1546)", () => {
+    renderItem({
+      id: "m1",
+      kind: "message",
+      author: "agent",
+      authorName: "GLM",
+      text: "Saving both files via the API.",
+      interstitial: true,
+      retained: true,
+    });
+    expect(
+      container.querySelector('[data-testid="task-chat-agent-bubble"]'),
+    ).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-avatar"]')).not.toBeNull();
+    expect(container.textContent).toContain("GLM");
+    expect(container.textContent).toContain("Saving both files via the API.");
+  });
+
+  it("still hides a non-retained interstitial (legacy adapters unchanged)", () => {
+    renderItem({
+      id: "m1",
+      kind: "message",
+      author: "agent",
+      authorName: "CEO",
+      text: "Transient progress line.",
+      interstitial: true,
+    });
+    expect(container.textContent).toBe("");
+  });
 });
 
 describe("TaskChatBubble footer line (round 9)", () => {

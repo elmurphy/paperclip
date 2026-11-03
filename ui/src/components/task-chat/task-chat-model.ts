@@ -136,6 +136,12 @@ export interface TaskChatMessageItem {
   onBehalfOfUserName?: string;
   /** A transient provider progress update, distinct from the durable final response. */
   interstitial?: boolean;
+  /**
+   * Retained progress text (MUR-1546): an interstitial from a progress-
+   * retaining adapter (pi_local) that must stay readable after the turn —
+   * rendered instead of being dropped by the bubble's interstitial guard.
+   */
+  retained?: boolean;
   /** Epoch ms of the message's first streamed chunk. */
   atMs?: number;
   /** Index of the latest transcript event folded into this logical block. */
@@ -171,6 +177,11 @@ export interface TaskChatThinkingItem {
   streaming?: boolean;
   /** When true, render collapsed ("Worked for N") with an expand affordance. */
   collapsed?: boolean;
+  /**
+   * Retained reasoning (MUR-1546): reasoning from a progress-retaining
+   * adapter (pi_local) that renders expanded and survives the turn.
+   */
+  retained?: boolean;
   /** Human-readable elapsed label for the collapsed header. */
   summaryLabel?: string;
   /** Provider-emitted reasoning surface; never synthesized by the UI. */
@@ -232,6 +243,11 @@ export interface TaskChatStatusItem {
    * ends (PAP-368) — nothing persists in the settled thread.
    */
   selfTalk?: string;
+  /**
+   * Progress-retaining adapter (pi_local, MUR-1546): a finished selfTalk
+   * line is held indefinitely instead of sliding out after the dwell.
+   */
+  retainProgress?: boolean;
   elapsedMs?: number;
   /** Run start epoch ms; live states tick their own elapsed from this. */
   startedAtMs?: number;

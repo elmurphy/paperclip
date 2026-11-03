@@ -334,4 +334,84 @@ describe("TaskChatRunnerActivityGroup", () => {
       ),
     ).toBeNull();
   });
+
+  it("starts expanded with retained thinking detail open (MUR-1546 pi_local)", () => {
+    act(() =>
+      root.render(
+        <TaskChatExpansionState.Provider value={memory}>
+          <MemoryRouter>
+            <ThemeProvider>
+              <TaskChatRunnerActivityGroup
+                item={{
+                  id: "settled:phase",
+                  kind: "activity_phase",
+                  items: [
+                    tool("one", "completed"),
+                    {
+                      id: "thought",
+                      kind: "thinking",
+                      lines: [
+                        "Considering the ipRateLimit helper.",
+                        "Second reasoning line.",
+                      ],
+                      collapsed: false,
+                      retained: true,
+                    },
+                  ],
+                  summary: "Ran commands",
+                  active: false,
+                }}
+              />
+            </ThemeProvider>
+          </MemoryRouter>
+        </TaskChatExpansionState.Provider>,
+      ),
+    );
+    // Group expanded without a click...
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    const rows = container.querySelectorAll("li");
+    expect(rows.length).toBe(2);
+    // ...and the retained thinking row's detail renders its full text (the
+    // first line only ever renders inside the opened detail).
+    const detail = container.querySelector(
+      '[data-testid="task-chat-runner-activity-detail"]',
+    );
+    expect(detail?.textContent).toContain("Considering the ipRateLimit helper.");
+    expect(detail?.textContent).toContain("Second reasoning line.");
+    // Manual collapse of the group still works and sticks.
+    act(() => toggle().click());
+    expect(container.querySelector("li")).toBeNull();
+  });
+
+  it("keeps non-retained settled thinking collapsed exactly as today (MUR-1546)", () => {
+    render(
+      [
+        {
+          id: "thought",
+          kind: "thinking",
+          lines: ["Considering the ipRateLimit helper.", "Second reasoning line."],
+          collapsed: true,
+        },
+      ],
+      "settled",
+      false,
+    );
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(
+      container.querySelector(
+        '[data-testid="task-chat-runner-activity-detail"]',
+      ),
+    ).toBeNull();
+    act(() => toggle().click());
+    // Row visible, but its detail stays closed until clicked: the first line
+    // only renders inside the detail (the row shows just the last line).
+    expect(container.querySelectorAll("li").length).toBe(1);
+    expect(
+      container.querySelector(
+        '[data-testid="task-chat-runner-activity-detail"]',
+      ),
+    ).toBeNull();
+    expect(container.textContent).toContain("Second reasoning line.");
+    expect(container.textContent).not.toContain("Considering the ipRateLimit");
+  });
 });

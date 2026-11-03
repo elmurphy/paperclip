@@ -151,11 +151,14 @@ function TaskChatBubbleContent({
   const openImage = useCallback((src: string) => {
     if (!openIssueGallery?.(src)) setLightboxSrc(src);
   }, [openIssueGallery]);
-  if (item.interstitial) {
+  if (item.interstitial && !item.retained) {
     // Interstitial updates are ephemeral (PAP-361): while streaming the text
     // lives on the live parent row's line (TaskChatStatusItem.selfTalk), and
     // once finished it renders nowhere — the run log / classic transcript
-    // remain the archive. Never rendered as a bubble.
+    // remain the archive. Never rendered as a bubble. Progress-retaining
+    // adapters (pi_local, MUR-1546) mark their text `retained`: it renders
+    // as a normal bubble/line so progress narration stays readable after
+    // the turn.
     return null;
   }
 

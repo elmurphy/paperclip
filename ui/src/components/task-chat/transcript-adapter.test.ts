@@ -13,6 +13,7 @@ import {
   embedPlanDocumentAtWriteBoundary,
   flattenSelfTalk,
   isNestableLiveChild,
+  isProgressRetainingAdapter,
   ISSUE_BRIEF_ITEM_ID,
   omitProgressRepeatedByResponseAcrossSegments,
   paperclipRunnerActivityItems,
@@ -2834,5 +2835,111 @@ describe("prependIssueBrief (PAP-375)", () => {
     expect(prependIssueBrief([], true).map((i) => i.kind)).toEqual(["brief"]);
     const items = [entry("u1", 1_000).item];
     expect(prependIssueBrief(items, false)).toBe(items);
+  });
+});
+
+describe("transcriptToTaskChatItems retainProgress (MUR-1546)", () => {
+  // Channel-less pi_local-style transcript: reasoning + progress narration +
+  // tool call + more narration. No `channel` anywhere (pi_local never sets it).
+  const channelLessStream: TranscriptEntry[] = [
+    { kind: "thinking", ts: TS, text: "Considering the ipRateLimit helper." } as TranscriptEntry,
+    { kind: "assistant", ts: TS, text: "I'll extend the ipRateLimit helper." } as TranscriptEntry,
+    toolCall("Bash", { command: "pnpm test" }),
+    { kind: "assistant", ts: "2026-07-31T12:00:05.000Z", text: "Tests pass. Moving on." } as TranscriptEntry,
+  ];
+  const finalChannelStream: TranscriptEntry[] = [
+    { kind: "assistant", ts: TS, channel: "final", text: "The durable answer." } as TranscriptEntry,
+  ];
+
+  it("marks channel-less messages retained and thinking expanded when the flag is set", () => {
+    const items = transcriptToTaskChatItems(channelLessStream, {
+      runId: "pi-run",
+      running: false,
+      retainProgress: true,
+    });
+    const messages = items.filter((it) => it.kind === "message");
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      if (message.kind !== "message") continue;
+      expect(message.interstitial).toBe(true);
+      expect(message.retained).toBe(true);
+    }
+    const thinking = items.find((it) => it.kind === "thinking");
+    expect(thinking).toBeDefined();
+    if (thinking?.kind !== "thinking") return;
+    expect(thinking.collapsed).toBe(false);
+    expect(thinking.retained).toBe(true);
+  });
+
+  it("keeps retained thinking expanded while the run is still live", () => {
+    const thinking = transcriptToTaskChatItems(channelLessStream, {
+      runId: "pi-run",
+      running: true,
+      retainProgress: true,
+    }).find((it) => it.kind === "thinking");
+    if (thinking?.kind !== "thinking") return;
+    expect(thinking.collapsed).toBe(false);
+    expect(thinking.retained).toBe(true);
+  });
+
+  it("does not retain an explicit final-channel message", () => {
+    const message = transcriptToTaskChatItems(finalChannelStream, {
+      runId: "pi-run",
+      running: false,
+      retainProgress: true,
+    }).find((it) => it.kind === "message");
+    if (message?.kind !== "message") return;
+    expect(message.interstitial).toBe(false);
+    expect(message.retained).toBeUndefined();
+  });
+
+  it("produces today's output byte-for-byte when the flag is absent (claude_local case)", () => {
+    for (const running of [false, true]) {
+      const legacy = transcriptToTaskChatItems(channelLessStream, {
+        runId: "run-1",
+        running,
+      });
+      for (const item of legacy) {
+        if (item.kind === "message") {
+          if (item.channel !== "final") expect(item.interstitial).toBe(true);
+          expect(item.retained).toBeUndefined();
+        }
+        if (item.kind === "thinking") {
+          expect(item.collapsed).toBe(!running);
+          expect(item.retained).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  it("produces today's output when the flag is explicitly false", () => {
+    const legacy = transcriptToTaskChatItems(channelLessStream, {
+      runId: "run-1",
+      running: false,
+      retainProgress: false,
+    });
+    const messages = legacy.filter((it) => it.kind === "message");
+    for (const message of messages) {
+      if (message.kind !== "message") continue;
+      expect(message.interstitial).toBe(true);
+      expect("retained" in message).toBe(false);
+    }
+    const thinking = legacy.find((it) => it.kind === "thinking");
+    if (thinking?.kind === "thinking") {
+      expect(thinking.collapsed).toBe(true);
+      expect("retained" in thinking).toBe(false);
+    }
+  });
+});
+
+describe("isProgressRetainingAdapter (MUR-1546)", () => {
+  it("retains only pi_local", () => {
+    expect(isProgressRetainingAdapter("pi_local")).toBe(true);
+    expect(isProgressRetainingAdapter("claude_local")).toBe(false);
+    expect(isProgressRetainingAdapter("codex_local")).toBe(false);
+    expect(isProgressRetainingAdapter("paperclip_runner")).toBe(false);
+    expect(isProgressRetainingAdapter(undefined)).toBe(false);
+    expect(isProgressRetainingAdapter("")).toBe(false);
+    expect(isProgressRetainingAdapter(null)).toBe(false);
   });
 });

@@ -304,6 +304,75 @@ describe("TaskChatStatusPill whimsy", () => {
     expect(container.textContent).not.toContain("Held across the turn?");
     expect(container.querySelector('[data-testid="task-chat-live-self-talk"]')).toBeNull();
   });
+
+  it("never slides a retained held line out (MUR-1546 pi_local)", () => {
+    document.documentElement.style.setProperty("--motion-interstitial-dwell", "4000ms");
+    document.documentElement.style.setProperty("--motion-line-scroll", "240ms");
+    render(
+      liveStatus({
+        label: "Responding",
+        selfTalk: "Step 1 done, verifying now.",
+        retainProgress: true,
+      }),
+    );
+    render(liveStatus({ retainProgress: true }));
+    // selfTalk gone → held; far past the dwell + exit windows the line stays.
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    let line = container.querySelector('[data-testid="task-chat-live-self-talk"]');
+    expect(line?.textContent).toBe("Step 1 done, verifying now.");
+    expect(line?.getAttribute("data-leaving")).toBeNull();
+    expect(line?.getAttribute("data-streaming")).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    line = container.querySelector('[data-testid="task-chat-live-self-talk"]');
+    expect(line?.textContent).toBe("Step 1 done, verifying now.");
+    expect(line?.getAttribute("data-leaving")).toBeNull();
+  });
+
+  it("still clears a retained held line when the run ends (settled item owns the text)", () => {
+    document.documentElement.style.setProperty("--motion-interstitial-dwell", "4000ms");
+    render(
+      liveStatus({
+        label: "Responding",
+        selfTalk: "Final progress note.",
+        retainProgress: true,
+      }),
+    );
+    render(liveStatus({ status: "interrupted", label: "Interrupted" }));
+    expect(container.querySelector('[data-testid="task-chat-interstitial-row"]')).toBeNull();
+  });
+
+  it("keeps swap pacing for a retained line: a queued update still waits out the dwell", () => {
+    document.documentElement.style.setProperty("--motion-interstitial-dwell", "4000ms");
+    render(
+      liveStatus({
+        label: "Responding",
+        selfTalk: "Update A.",
+        retainProgress: true,
+      }),
+    );
+    render(liveStatus({ retainProgress: true }));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    render(
+      liveStatus({ label: "Responding", selfTalk: "Update B.", retainProgress: true }),
+    );
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(container.textContent).toContain("Update A.");
+    expect(container.textContent).not.toContain("Update B.");
+    act(() => {
+      vi.advanceTimersByTime(1100);
+    });
+    const line = container.querySelector('[data-testid="task-chat-live-self-talk"]');
+    expect(line?.textContent).toBe("Update B.");
+    expect(line?.getAttribute("data-leaving")).toBeNull();
+  });
 });
 
 describe("lineScrollOffset", () => {
