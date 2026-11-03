@@ -1731,6 +1731,49 @@ describe("interstitial self-talk classification (PAP-355)", () => {
   });
 });
 
+describe("keepAgentText (MUR-1546 pi_local durable text)", () => {
+  const settled: TranscriptEntry[] = [
+    {
+      kind: "thinking",
+      ts: TS,
+      text: "The progress text vanishes because it is interstitial.",
+      channel: "summary",
+    } as TranscriptEntry,
+    {
+      kind: "assistant",
+      ts: "2026-07-31T12:00:03.000Z",
+      text: "Reading the adapter sources now.",
+    } as TranscriptEntry,
+  ];
+
+  it("MUR-1546 keepAgentText keeps unclassified assistant text durable and thinking expanded when settled", () => {
+    const items = transcriptToTaskChatItems(settled, {
+      runId: "run-pi-local",
+      running: false,
+      keepAgentText: true,
+    });
+    const message = items.find((it) => it.kind === "message");
+    if (message?.kind !== "message") throw new Error("message item missing");
+    expect(message.interstitial).toBe(false);
+    const thinking = items.find((it) => it.kind === "thinking");
+    if (thinking?.kind !== "thinking") throw new Error("thinking item missing");
+    expect(thinking.collapsed).toBe(false);
+  });
+
+  it("MUR-1546 default options keep unclassified text interstitial and thinking collapsed when settled", () => {
+    const items = transcriptToTaskChatItems(settled, {
+      runId: "run-claude-local",
+      running: false,
+    });
+    const message = items.find((it) => it.kind === "message");
+    if (message?.kind !== "message") throw new Error("message item missing");
+    expect(message.interstitial).toBe(true);
+    const thinking = items.find((it) => it.kind === "thinking");
+    if (thinking?.kind !== "thinking") throw new Error("thinking item missing");
+    expect(thinking.collapsed).toBe(true);
+  });
+});
+
 describe("flattenSelfTalk", () => {
   it("strips markdown markers to one plain line", () => {
     expect(

@@ -1506,6 +1506,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (liveRun && source.id === liveRun.id) continue;
       const entries = transcriptByRun.get(source.id) ?? [];
       const meta = linkedRunMetaById.get(source.id);
+      // MUR-1546: pi_local runs keep their streamed progress text as durable
+      // bubbles and their thinking expanded once the run settles.
+      const sourceKeepAgentText =
+        meta?.agentId != null &&
+        agentMap?.get(meta.agentId)?.adapterType === "pi_local";
       const historical = statusRelevance.isHistoricalRun(source.id);
       // A workspace admission attempt never started provider work. Its live
       // successor owns the waiting indicator; retain this attempt in the run log.
@@ -1566,6 +1571,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runId: source.id,
         agentName: meta?.agentName,
         running: false,
+        keepAgentText: sourceKeepAgentText,
       });
       const sourceHasPendingAttention = (interactions ?? []).some(
         (interaction) =>
@@ -1873,6 +1879,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           runId: source.id,
           agentName: meta?.agentName,
           running: false,
+          keepAgentText: sourceKeepAgentText,
         });
         const parsed =
           source.id === planDocumentSourceRunId && planTurnItem
@@ -2022,6 +2029,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             runId: liveRun.id,
             agentName: liveRun.agentName,
             running: false,
+            keepAgentText:
+              agentMap?.get(liveRun.agentId)?.adapterType === "pi_local",
           });
           const parsed =
             liveRun.id === planDocumentSourceRunId && planTurnItem
@@ -2336,6 +2345,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     linkedRunMetaById.get(tailRunId ?? "")?.agentId ??
     issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
+  // MUR-1546: a pi_local tail keeps progress text and thinking visible while
+  // it streams and through the settle gap (TaskChatLiveTail always renders its
+  // timeline as live, so durable messages render the same as interstitials).
+  const tailKeepAgentText = tailAgent?.adapterType === "pi_local";
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;
   const tailItems = useMemo(
@@ -2345,6 +2358,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runId: tailRunId,
         agentName: tailAgentName,
         running: tailStreaming,
+        keepAgentText: tailKeepAgentText,
       });
       return tailPlanItem
         ? embedPlanDocumentAtWriteBoundary(parsed, tailPlanItem)
@@ -2357,6 +2371,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailContentKey,
       tailStreaming,
       tailAgentName,
+      tailKeepAgentText,
       tailPlanContentKey,
     ],
   );

@@ -568,6 +568,14 @@ interface TranscriptAdapterOptions {
   agentName?: string;
   /** True while the run is still in flight (drives streaming cursors). */
   running: boolean;
+  /**
+   * Keep agent-authored text readable after the run settles (MUR-1546):
+   * message items are emitted with `interstitial: false` so they render as
+   * normal bubbles through TaskChatBubble, and thinking items stay expanded
+   * (`collapsed: false`). Gated to pi_local by the call sites; the default
+   * (false) preserves today's byte-for-byte behavior for every other adapter.
+   */
+  keepAgentText?: boolean;
 }
 
 /**
@@ -577,7 +585,7 @@ interface TranscriptAdapterOptions {
  */
 export function transcriptToTaskChatItems(
   entries: readonly TranscriptEntry[],
-  { runId, agentName, running }: TranscriptAdapterOptions,
+  { runId, agentName, running, keepAgentText = false }: TranscriptAdapterOptions,
 ): TaskChatItem[] {
   const items: TaskChatItem[] = [];
   const toolIndexById = new Map<string, number>();
@@ -654,8 +662,9 @@ export function transcriptToTaskChatItems(
             lines: entry.text ? entry.text.split("\n") : [],
             streaming: running && entry.lifecycle !== "completed",
             // Settled history folds its thinking behind the header (v7);
-            // the in-flight run streams it expanded.
-            collapsed: !running,
+            // the in-flight run streams it expanded. keepAgentText (pi_local,
+            // MUR-1546) keeps it expanded once the run settles too.
+            collapsed: !running && !keepAgentText,
             channel: entry.channel,
             lifecycleOnly,
             transcriptIndex: i,
@@ -704,7 +713,9 @@ export function transcriptToTaskChatItems(
             // Explicit final-answer items stream durably. Unclassified text
             // remains transient for backwards compatibility and fail-closed
             // handling of a delta whose start metadata was missed.
-            interstitial: channel !== "final",
+            // keepAgentText (pi_local, MUR-1546) keeps it durable so the
+            // bubble survives the turn.
+            interstitial: keepAgentText ? false : channel !== "final",
             atMs: Number.isFinite(atMs) ? atMs : undefined,
             transcriptIndex: i,
           });
