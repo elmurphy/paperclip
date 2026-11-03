@@ -123,13 +123,16 @@ self.onmessage = function (e) {
       if (typeof resolved.createStdoutParser === "function") {
         createStdoutParser = resolved.createStdoutParser;
       }
-      if (!parseStdoutLine && createStdoutParser) {
+      // Prefer the stateful factory when exported: parsers that keep
+      // per-transcript state (e.g. duplicate suppression across events)
+      // otherwise degrade to their stateless line-by-line fallback. The
+      // single worker-held instance keeps that state across parse requests.
+      if (createStdoutParser) {
         fallbackParser = createStdoutParser();
         if (fallbackParser && typeof fallbackParser.parseLine === "function") {
           parseStdoutLine = (line, ts) => fallbackParser.parseLine(line, ts);
         }
       }
-
       if (!parseStdoutLine) {
         self.postMessage({ type: "error", message: "Parser module exports no usable parseStdoutLine or createStdoutParser" });
         return;
