@@ -1912,6 +1912,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           break;
         }
       }
+      // MUR-1566: a settled legacy pi_local turn has no posted reply comment
+      // and no runner response slot, so the final-channel message the parser
+      // marks (excluded from the turn's timeline rows) rendered nowhere once
+      // the MUR-1543 parser dedup removed its channel-less duplicate. Resolve
+      // it once over the whole run — strictly the explicit final-channel text,
+      // no fallbacks — so the last populated segment renders it exactly once.
+      const legacyProgressFinalResponse =
+        !sourceIsPaperclipRunner &&
+        !sourceHasPresentationComment &&
+        isProgressRetainingAdapter(source.adapterType)
+          ? paperclipRunnerFinalResponse(parsedSource, {
+              runId: source.id,
+              agentName: meta?.agentName,
+              allowFallback: false,
+            })
+          : undefined;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
         if (segment.entries.length === 0) continue;
@@ -1936,7 +1952,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       ? acceptedSummary
                       : undefined,
                 })
-            : undefined;
+            : legacyProgressFinalResponse &&
+                segmentIndex === lastPopulatedSegmentIndex
+              ? legacyProgressFinalResponse
+              : undefined;
         const children = settledRunChildren(
           timelineItemsBySegment[segmentIndex] ?? [],
         );
