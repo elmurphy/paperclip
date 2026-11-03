@@ -201,8 +201,43 @@ describe("createPiStdoutParser", () => {
 
     expect(byKind(entries, "assistant").map((e) => e.text)).toEqual(["Calling."]);
     const toolResults = byKind(entries, "tool_result");
-    expect(toolResults).toHaveLength(2); // tool_execution_end + turn_end.toolResults (unchanged old behavior)
+    expect(toolResults).toHaveLength(1); // MUR-1557: turn_end.toolResults skips the id tool_execution_end already emitted
     expect(toolResults[0]).toMatchObject({ toolUseId: "t-9", toolName: "bash", content: "ok" });
+  });
+
+  it("MUR-1557: tool_execution_end + turn_end.toolResults with the same toolCallId yield exactly 1 tool_result", () => {
+    const parser = createPiStdoutParser();
+    const entries = feed(parser, [
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Run it." }] },
+      },
+      { type: "tool_execution_start", toolCallId: "dup-1", toolName: "bash", args: { cmd: "echo hi" } },
+      { type: "tool_execution_end", toolCallId: "dup-1", toolName: "bash", result: "hi", isError: false },
+      {
+        type: "turn_end",
+        message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Run it." }] },
+        toolResults: [
+          { toolCallId: "dup-1", toolName: "bash", content: "hi", isError: false },
+          { toolCallId: "solo-2", content: [{ type: "text", text: "only in turn_end" }], isError: false },
+        ],
+      },
+    ]);
+
+    // dup-1 was emitted at tool_execution_end; turn_end.toolResults must not repeat it.
+    const toolResults = byKind(entries, "tool_result");
+    expect(toolResults.map((r) => r.toolUseId).sort()).toEqual(["dup-1", "solo-2"]);
+    expect(toolResults.filter((r) => r.toolUseId === "dup-1")).toHaveLength(1);
+    // The surviving dup-1 entry is the tool_execution_end emission (name + content intact).
+    expect(toolResults.find((r) => r.toolUseId === "dup-1")).toMatchObject({
+      toolName: "bash",
+      content: "hi",
+      isError: false,
+    });
+    // solo-2 never had a tool_execution_end, so turn_end.toolResults still emits it once.
+    expect(countOccurrences(entries, "only in turn_end")).toBe(1);
+    expect(countOccurrences(entries, "hi")).toBe(1);
   });
 
   it("(e-fallback) turn_end without message_end emits the message content once (safety net)", () => {

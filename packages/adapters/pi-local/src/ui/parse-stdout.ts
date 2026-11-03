@@ -53,6 +53,10 @@ interface PiStdoutParserState {
   emittedThinking: boolean;
   /** The current message's assistant text was emitted (once, at message_end). */
   emittedText: boolean;
+  /** Tool call ids whose tool_result was already emitted. Pi reports each
+   * tool result at tool_execution_end AND again in turn_end.toolResults;
+   * the first emission wins and the second is skipped. */
+  emittedToolResultIds: Set<string>;
 }
 
 function createPiStdoutParserState(): PiStdoutParserState {
@@ -61,6 +65,7 @@ function createPiStdoutParserState(): PiStdoutParserState {
     sawThinkingDelta: false,
     emittedThinking: false,
     emittedText: false,
+    emittedToolResultIds: new Set(),
   };
 }
 
@@ -73,11 +78,23 @@ function resetMessageFlags(state: PiStdoutParserState): void {
 function buildToolResultEntries(
   toolResults: Array<Record<string, unknown>>,
   ts: string,
-  state: PiStdoutParserState,
+  state: PiStdoutParserState | null,
 ): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const tr of toolResults) {
     const toolCallId = asString(tr.toolCallId, `tool-${Date.now()}`);
+
+    // MUR-1557: skip ids whose tool_result was already emitted (typically
+    // by tool_execution_end). Only with per-transcript state; the stateless
+    // fallback (state === null) keeps its behavior unchanged.
+    if (state) {
+      if (state.emittedToolResultIds.has(toolCallId)) {
+        state.pendingToolCalls.delete(toolCallId);
+        continue;
+      }
+      state.emittedToolResultIds.add(toolCallId);
+    }
+
     const content = tr.content;
     const isError = tr.isError === true;
 
@@ -93,7 +110,7 @@ function buildToolResultEntries(
     }
 
     // Get tool name from pending calls if available
-    const pendingCall = state.pendingToolCalls.get(toolCallId);
+    const pendingCall = state?.pendingToolCalls.get(toolCallId);
     const toolName = asString(tr.toolName, pendingCall?.toolName || "tool");
 
     entries.push({
@@ -106,7 +123,7 @@ function buildToolResultEntries(
     });
 
     // Clean up pending call
-    state.pendingToolCalls.delete(toolCallId);
+    state?.pendingToolCalls.delete(toolCallId);
   }
   return entries;
 }
@@ -218,7 +235,7 @@ function parsePiLineInternal(line: string, ts: string, state: PiStdoutParserStat
 
     // Process tool results - match with pending tool calls
     if (toolResults) {
-      entries.push(...buildToolResultEntries(toolResults, ts, state ?? createPiStdoutParserState()));
+      entries.push(...buildToolResultEntries(toolResults, ts, state));
     }
 
     return entries;
@@ -356,9 +373,15 @@ function parsePiLineInternal(line: string, ts: string, state: PiStdoutParserStat
       contentStr = String(result);
     }
 
-    // Clean up pending call
+    // Clean up pending call; MUR-1557: skip when this id's tool_result was
+    // already emitted (turn_end.toolResults can precede this event in odd
+    // logs — the first emission wins either way).
     if (state) {
       state.pendingToolCalls.delete(toolCallId);
+      if (state.emittedToolResultIds.has(toolCallId)) {
+        return [];
+      }
+      state.emittedToolResultIds.add(toolCallId);
     }
 
     return [{
