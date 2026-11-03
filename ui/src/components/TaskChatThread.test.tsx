@@ -2919,6 +2919,204 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
+  it("MUR-1566: renders the final answer exactly once for a settled legacy pi_local turn without a posted comment", () => {
+    const finalText = "MUR-1566 unique final answer body";
+    transcriptState.transcriptByRun.set("pi-settled", [
+      {
+        kind: "assistant",
+        channel: "progress",
+        ts: "2026-08-25T18:00:01.000Z",
+        text: "Inspecting the transcript adapter.",
+      },
+      {
+        kind: "tool_call",
+        ts: "2026-08-25T18:00:02.000Z",
+        name: "Read",
+        input: { file_path: "transcript-adapter.ts" },
+        toolUseId: "pi-tool",
+      },
+      {
+        kind: "tool_result",
+        ts: "2026-08-25T18:00:03.000Z",
+        toolUseId: "pi-tool",
+        toolName: "Read",
+        content: "adapter contents",
+        isError: false,
+      },
+      {
+        kind: "assistant",
+        channel: "final",
+        ts: "2026-08-25T18:00:05.000Z",
+        text: finalText,
+      },
+    ]);
+
+    render(
+      <TaskChatThread
+        comments={[]}
+        onAdd={async () => {}}
+        linkedRuns={[
+          {
+            runId: "pi-settled",
+            runtimeMode: "legacy",
+            status: "succeeded",
+            agentId: "agent-1",
+            agentName: "Pi agent",
+            adapterType: "pi_local",
+            createdAt: "2026-08-25T18:00:00.000Z",
+            startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:06.000Z",
+          },
+        ]}
+      />,
+    );
+
+    const finalSlots = container.querySelectorAll(
+      '[data-testid="task-chat-final-response"]',
+    );
+    expect(finalSlots).toHaveLength(1);
+    expect(finalSlots[0]?.textContent).toContain(finalText);
+    // Exactly once anywhere in the turn — no duplicate of the final text.
+    expect(container.textContent?.match(/MUR-1566 unique final answer body/g))
+      .toHaveLength(1);
+    // MUR-1546 retained progress text stays readable after the turn.
+    expect(container.textContent).toContain("Inspecting the transcript adapter.");
+    expect(container.querySelector('[data-testid="task-chat-runner-turn"]')).toBeNull();
+  });
+
+  it("MUR-1566: keeps a posted comment as the only answer for a settled legacy pi_local turn", () => {
+    transcriptState.transcriptByRun.set("pi-commented", [
+      {
+        kind: "assistant",
+        channel: "final",
+        ts: "2026-08-25T18:00:05.000Z",
+        text: "Transcript-only answer that must not duplicate the comment.",
+      },
+    ]);
+
+    render(
+      <TaskChatThread
+        comments={[
+          {
+            id: "pi-reply",
+            body: "Posted comment answer.",
+            runId: "pi-commented",
+            companyId: "company",
+            issueId: "issue",
+            authorType: "agent" as const,
+            authorAgentId: "agent-1",
+            authorUserId: null,
+            presentation: null,
+            metadata: null,
+            createdAt: new Date("2026-08-25T18:00:06.000Z"),
+            updatedAt: new Date("2026-08-25T18:00:06.000Z"),
+          },
+        ]}
+        onAdd={async () => {}}
+        linkedRuns={[
+          {
+            runId: "pi-commented",
+            runtimeMode: "legacy",
+            status: "succeeded",
+            agentId: "agent-1",
+            agentName: "Pi agent",
+            adapterType: "pi_local",
+            createdAt: "2026-08-25T18:00:00.000Z",
+            startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:06.000Z",
+          },
+        ]}
+      />,
+    );
+
+    expect(
+      container.querySelector('[data-testid="task-chat-final-response"]'),
+    ).toBeNull();
+    expect(container.textContent).toContain("Posted comment answer.");
+  });
+
+  it("MUR-1566: leaves claude_local and Paperclip Runner turns rendering exactly as before", () => {
+    // claude_local: final-channel text without a posted comment stays excluded
+    // from the legacy turn surface (unchanged interstitial behavior).
+    transcriptState.transcriptByRun.set("claude-settled", [
+      {
+        kind: "tool_call",
+        ts: "2026-08-25T18:00:02.000Z",
+        name: "Read",
+        input: { file_path: "src/claude.ts" },
+        toolUseId: "claude-tool",
+      },
+      {
+        kind: "tool_result",
+        ts: "2026-08-25T18:00:03.000Z",
+        toolUseId: "claude-tool",
+        toolName: "Read",
+        content: "claude contents",
+        isError: false,
+      },
+      {
+        kind: "assistant",
+        channel: "final",
+        ts: "2026-08-25T18:00:05.000Z",
+        text: "Claude transcript-only final text.",
+      },
+    ]);
+    // Paperclip Runner: the durable response slot keeps its runner behavior.
+    nativeTranscriptState.transcriptByRun.set("runner-settled", [
+      {
+        kind: "assistant",
+        channel: "progress",
+        ts: "2026-08-25T18:00:01.000Z",
+        text: "Runner progress line.",
+      },
+      {
+        kind: "assistant",
+        channel: "final",
+        ts: "2026-08-25T18:00:05.000Z",
+        text: "Runner durable final answer.",
+      },
+    ]);
+
+    render(
+      <TaskChatThread
+        comments={[]}
+        onAdd={async () => {}}
+        linkedRuns={[
+          {
+            runId: "claude-settled",
+            runtimeMode: "legacy",
+            status: "succeeded",
+            agentId: "agent-1",
+            agentName: "Claude agent",
+            adapterType: "claude_local",
+            createdAt: "2026-08-25T18:00:00.000Z",
+            startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:06.000Z",
+          },
+          {
+            runId: "runner-settled",
+            runtimeMode: "native",
+            status: "succeeded",
+            agentId: "agent-2",
+            agentName: "Runner agent",
+            adapterType: "paperclip_runner",
+            createdAt: "2026-08-25T18:00:00.000Z",
+            startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:06.000Z",
+          },
+        ]}
+      />,
+    );
+
+    const finalSlots = container.querySelectorAll(
+      '[data-testid="task-chat-final-response"]',
+    );
+    // Only the runner's durable response slot exists; claude_local is unchanged.
+    expect(finalSlots).toHaveLength(1);
+    expect(finalSlots[0]?.textContent).toContain("Runner durable final answer.");
+    expect(container.textContent).not.toContain("Claude transcript-only final text.");
+  });
+
   it.each(DIRECT_ADAPTER_TYPES)(
     "keeps an empty active %s run on the legacy status surface",
     (adapterType) => {

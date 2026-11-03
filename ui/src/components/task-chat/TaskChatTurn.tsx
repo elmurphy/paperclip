@@ -90,6 +90,23 @@ export function TaskChatTurn({
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
+  // The durable final answer renders outside the fold so it stays visible
+  // even while the activity history is collapsed. Shared by the runner
+  // timeline branch and the classic legacy branch (settled legacy pi_local
+  // turns own this slot too when no posted comment carries the reply —
+  // MUR-1566).
+  const finalResponseBlock = item.finalResponse ? (
+    <div className="w-full" data-testid="task-chat-final-response">
+      <div
+        className="break-words px-1 py-2 text-sm text-foreground"
+        data-testid="task-chat-agent-bubble"
+      >
+        <MarkdownBody softBreaks linkIssueReferences>
+          {item.finalResponse.text}
+        </MarkdownBody>
+      </div>
+    </div>
+  ) : null;
   // The new Paperclip Runner task surface owns one durable chronological
   // timeline. The Worked/Stopped row is its stable header, so it stays directly
   // below the preceding human bubble and above commentary, activity phases,
@@ -139,18 +156,7 @@ export function TaskChatTurn({
             ))}
           </div>
         ) : null}
-        {item.finalResponse ? (
-          <div className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
-          </div>
-        ) : null}
+        {finalResponseBlock}
       </div>
     );
   }
@@ -307,6 +313,7 @@ export function TaskChatTurn({
           ))}
         </div>
       ) : null}
+      {finalResponseBlock}
     </div>
   );
 }
