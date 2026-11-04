@@ -56,6 +56,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
+import { compactPiLogLine } from "./compact-log-line.js";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
@@ -732,7 +733,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // Emit complete lines
         for (const line of lines) {
           if (line) {
-            await onLog(stream, line + "\n");
+            // MUR-1670: drop message/partial snapshots from message_update rows
+            // before logging; accounting above still sees the raw stream.
+            await onLog(stream, compactPiLogLine(line) + "\n");
           }
         }
       };
