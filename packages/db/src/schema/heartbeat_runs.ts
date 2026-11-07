@@ -176,6 +176,15 @@ export const heartbeatRuns = pgTable(
       sql`(${table.contextSnapshot} ->> 'issueId')`,
       table.createdAt.desc(),
     ),
+    companyCtxPaperclipIssueIdx: index("heartbeat_runs_company_ctx_pcissue_idx").on(
+      table.companyId,
+      sql`((${table.contextSnapshot} -> 'paperclipIssue') ->> 'id')`,
+    ),
+    companyCtxRecoveryCreatedIdx: index("heartbeat_runs_company_ctx_recovery_created_idx").on(
+      table.companyId,
+      sql`(${table.contextSnapshot} ->> 'recoveryActionId')`,
+      table.createdAt.desc(),
+    ),
     companyCtxTaskCreatedIdx: index("heartbeat_runs_company_ctx_task_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'taskId')`,
