@@ -2231,6 +2231,7 @@ export function heartbeatService(
   const runDispatch = createRunDispatch(db);
   const {
     scheduleBoundedRetryForRun,
+    rearmIssueMonitorAfterMonitorRun,
     timerClaimWasFirstHeartbeat,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     findSharedWorkspaceHolder,
@@ -14018,6 +14019,23 @@ export function heartbeatService(
               parseObject(livenessRun.contextSnapshot)
                 .resumeSessionGoalHeartbeat === true,
           });
+          // MUR-2425: a monitor fire consumes the issue monitor. After ANY fire
+          // (success or exhausted failure) the monitor must be re-armed so the
+          // task does not go dark. The run row is final here and the agent's
+          // own issue PATCHes are already visible; an agent that re-armed its
+          // own monitor is skipped by the monitor_already_scheduled guard.
+          if (outcome === "succeeded") {
+            await rearmIssueMonitorAfterMonitorRun(
+              livenessRun,
+              new Date(),
+              "succeeded",
+            ).catch((error) => {
+              logger.warn(
+                { err: error, runId: livenessRun.id, issueId },
+                "failed to re-arm issue monitor after succeeded monitor run",
+              );
+            });
+          }
           if (!conversationSettled) {
             await handleIssueReviewPathDisposition(livenessRun);
             if (livenessRun.runtimeMode !== "native") {

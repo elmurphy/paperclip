@@ -410,16 +410,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   /**
    * MUR-2425: consuming an issue monitor clears `monitorNextCheckAt` and strips
-   * the monitor policy from the issue. If the run that monitor woke then fails
-   * hard enough to exhaust its bounded retry budget, nothing is left to wake
-   * the assignee again: the task goes dark. Re-arm the same monitor once for
-   * the near future so the work retries under the monitor's own attempt and
-   * timeout bounds. Only monitor-source runs on still-assigned, still-active
-   * issues qualify; every other exhausted run is left untouched.
+   * the monitor policy from the issue. Whatever the fired run then does (fail
+   * hard enough to exhaust its bounded retry budget, or succeed), nothing is
+   * left to wake the assignee again: the task goes dark. Re-arm the same
+   * monitor once for the near future so the work continues under the monitor's
+   * own attempt and timeout bounds. Only monitor-source runs on still-assigned,
+   * still-active issues qualify; every other run is left untouched.
    */
-  async function rearmIssueMonitorAfterExhaustedMonitorRun(
+  async function rearmIssueMonitorAfterMonitorRun(
     run: typeof heartbeatRuns.$inferSelect,
     now: Date,
+    trigger: "exhausted_failure" | "succeeded",
   ): Promise<{ outcome: "rearmed" | "skipped"; reason?: string }> {
     const contextSnapshot = parseObject(run.contextSnapshot);
     if (contextSnapshot.source !== "issue.monitor") {
@@ -427,6 +428,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     if (run.scopeKind !== "issue" || !run.issueId) {
       return { outcome: "skipped", reason: "not_issue_scoped" };
+    }
+    // A succeeded monitor fire must never create an unbounded wake loop. Only
+    // re-arm when the monitor carries at least one bound; an unbounded monitor
+    // stays one-shot after success.
+    if (
+      trigger === "succeeded" &&
+      readRunNumber(contextSnapshot.maxAttempts) === null &&
+      readRunDate(contextSnapshot.timeoutAt) === null
+    ) {
+      return { outcome: "skipped", reason: "monitor_unbounded" };
     }
     const [issue] = await db
       .select()
@@ -485,7 +496,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     } catch (error) {
       logger.warn(
         { err: error, runId: run.id, issueId: issue.id },
-        "failed to prepare issue monitor re-arm after exhausted monitor run",
+        "failed to prepare issue monitor re-arm after monitor run",
       );
       return { outcome: "skipped", reason: "invalid_monitor_state" };
     }
@@ -503,10 +514,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       actorId: "heartbeat",
       agentId: run.agentId,
       runId: run.id,
-      action: "issue.monitor_rearmed_after_failed_run",
+      action:
+        trigger === "exhausted_failure"
+          ? "issue.monitor_rearmed_after_failed_run"
+          : "issue.monitor_rearmed_after_run",
       entityType: "issue",
       entityId: issue.id,
       details: {
+        trigger,
         identifier: issue.identifier,
         runId: run.id,
         nextCheckAt: rearmed[0].monitorNextCheckAt.toISOString(),
@@ -631,7 +646,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
       // A monitor-fire run that exhausts its retry budget leaves the issue with
       // no monitor (the fire consumed it). Re-arm it so the task is not dark.
-      await rearmIssueMonitorAfterExhaustedMonitorRun(run, now).catch((error) => {
+      await rearmIssueMonitorAfterMonitorRun(run, now, "exhausted_failure").catch((error) => {
         logger.warn(
           { err: error, runId: run.id, issueId },
           "failed to re-arm issue monitor after exhausted monitor run",
@@ -1970,6 +1985,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   return {
     scheduleBoundedRetryForRun,
+    rearmIssueMonitorAfterMonitorRun,
     timerClaimWasFirstHeartbeat,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     findSharedWorkspaceHolder,
