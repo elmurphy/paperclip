@@ -177,3 +177,194 @@ describePostgres("issue monitor re-arm after an exhausted monitor run", () => {
     expect(activities.some((row) => row.action === "issue.monitor_rearmed_after_failed_run")).toBe(false);
   });
 });
+
+// MUR-2425: a monitor fire consumes the issue monitor whatever the run does.
+// A succeeded fire must also re-arm it, but only when the monitor carries a
+// bound (maxAttempts or timeoutAt) so success can never create an unbounded
+// wake loop.
+describePostgres("issue monitor re-arm after a succeeded monitor run", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  const now = new Date("2026-11-08T12:00:00Z");
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("heartbeat-monitor-rearm-succeeded-");
+    db = createDb(database.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await database?.cleanup();
+  });
+
+  afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(issues);
+    await db.delete(heartbeatRunEvents);
+    await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
+    await db.delete(agents);
+    await db.delete(companies);
+  });
+
+  function boundRetries() {
+    const state = createHeartbeatRunState(db);
+    const deps = {
+      ...callbacks(),
+      getRun: state.getRun,
+      getAgent: state.getAgent,
+      resolveSessionBeforeForWakeup: state.resolveSessionBeforeForWakeup,
+      getAgentInvokability: (agent: Agent | null | undefined) => evaluateAgentInvokabilityFromDb(db, agent),
+      runDispatch: createRunDispatch(db),
+    };
+    return { retries: createHeartbeatRetries(db, deps), deps };
+  }
+
+  async function succeededFixture(
+    contextSnapshot: (issueId: string) => Record<string, unknown>,
+    overrides?: { issueStatus?: string; monitorNextCheckAt?: Date | null },
+  ) {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Monitor success rearm", issuePrefix: `S${companyId.slice(0, 8)}` });
+    const [agent] = await db.insert(agents).values({
+      companyId,
+      name: "Monitor agent",
+      adapterType: "pi_local",
+      status: "active",
+    }).returning();
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Monitor task",
+      status: overrides?.issueStatus ?? "in_progress",
+      assigneeAgentId: agent.id,
+      monitorNextCheckAt: overrides?.monitorNextCheckAt ?? null,
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      scopeKind: "issue",
+      issueId: issue.id,
+      status: "succeeded",
+      finishedAt: now,
+      contextSnapshot: contextSnapshot(issue.id),
+    }).returning();
+    return { companyId, agent, issue, run };
+  }
+
+  it("re-arms a bounded monitor after a succeeded monitor-fire run", async () => {
+    const timeoutAt = "2030-01-01T00:00:00.000Z";
+    const { issue, run } = await succeededFixture((issueId) => ({
+      issueId,
+      source: "issue.monitor",
+      monitorAttemptCount: 1,
+      maxAttempts: 3,
+      timeoutAt,
+      monitorNotes: "waiting on CI",
+      serviceName: "github-ci",
+      recoveryPolicy: "wake_owner",
+    }));
+
+    const { retries } = boundRetries();
+    const result = await retries.rearmIssueMonitorAfterMonitorRun(run as Run, now, "succeeded");
+    expect(result).toEqual({ outcome: "rearmed" });
+
+    const [rearmed] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(rearmed.monitorNextCheckAt).not.toBeNull();
+    expect(rearmed.monitorNextCheckAt!.getTime()).toBe(now.getTime() + 5 * 60 * 1000);
+    expect(rearmed.monitorScheduledBy).toBe("assignee");
+    expect(rearmed.monitorNotes).toBe("waiting on CI");
+    expect(rearmed.executionPolicy).toMatchObject({
+      monitor: expect.objectContaining({
+        serviceName: "github-ci",
+        maxAttempts: 3,
+        timeoutAt,
+        notes: "waiting on CI",
+        recoveryPolicy: "wake_owner",
+      }),
+    });
+
+    const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id));
+    const activity = activities.find((row) => row.action === "issue.monitor_rearmed_after_run" && row.runId === run.id);
+    expect(activity).toBeDefined();
+    expect(activity!.details).toMatchObject({ trigger: "succeeded", runId: run.id, attemptCount: 1, maxAttempts: 3 });
+    expect(activities.some((row) => row.action === "issue.monitor_rearmed_after_failed_run")).toBe(false);
+  });
+
+  it("leaves an already scheduled monitor unchanged", async () => {
+    const alreadyScheduled = new Date("2026-11-09T00:00:00Z");
+    const { issue, run } = await succeededFixture(
+      (issueId) => ({
+        issueId,
+        source: "issue.monitor",
+        monitorAttemptCount: 1,
+        maxAttempts: 3,
+        timeoutAt: "2030-01-01T00:00:00.000Z",
+      }),
+      { monitorNextCheckAt: alreadyScheduled },
+    );
+
+    const { retries } = boundRetries();
+    const result = await retries.rearmIssueMonitorAfterMonitorRun(run as Run, now, "succeeded");
+    expect(result).toEqual({ outcome: "skipped", reason: "monitor_already_scheduled" });
+
+    const [unchanged] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(unchanged.monitorNextCheckAt!.getTime()).toBe(alreadyScheduled.getTime());
+    const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id));
+    expect(activities.some((row) => row.action === "issue.monitor_rearmed_after_run")).toBe(false);
+  });
+
+  it("does not re-arm an unbounded monitor after success", async () => {
+    const { issue, run } = await succeededFixture((issueId) => ({
+      issueId,
+      source: "issue.monitor",
+      monitorAttemptCount: 1,
+    }));
+
+    const { retries } = boundRetries();
+    const result = await retries.rearmIssueMonitorAfterMonitorRun(run as Run, now, "succeeded");
+    expect(result).toEqual({ outcome: "skipped", reason: "monitor_unbounded" });
+
+    const [untouched] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(untouched.monitorNextCheckAt).toBeNull();
+    const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id));
+    expect(activities.some((row) => row.action === "issue.monitor_rearmed_after_run")).toBe(false);
+  });
+
+  it.each(["done", "blocked"])("does not re-arm when the issue is %s", async (issueStatus) => {
+    const { issue, run } = await succeededFixture(
+      (issueId) => ({
+        issueId,
+        source: "issue.monitor",
+        monitorAttemptCount: 1,
+        maxAttempts: 3,
+        timeoutAt: "2030-01-01T00:00:00.000Z",
+      }),
+      { issueStatus },
+    );
+
+    const { retries } = boundRetries();
+    const result = await retries.rearmIssueMonitorAfterMonitorRun(run as Run, now, "succeeded");
+    expect(result).toEqual({ outcome: "skipped", reason: "status_changed" });
+
+    const [untouched] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(untouched.monitorNextCheckAt).toBeNull();
+  });
+
+  it("leaves a succeeded non-monitor run untouched", async () => {
+    const { issue, run } = await succeededFixture((issueId) => ({
+      issueId,
+      source: "issue.timer",
+      monitorAttemptCount: 1,
+      maxAttempts: 3,
+      timeoutAt: "2030-01-01T00:00:00.000Z",
+    }));
+
+    const { retries } = boundRetries();
+    const result = await retries.rearmIssueMonitorAfterMonitorRun(run as Run, now, "succeeded");
+    expect(result).toEqual({ outcome: "skipped", reason: "not_monitor_source" });
+
+    const [untouched] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(untouched.monitorNextCheckAt).toBeNull();
+    const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id));
+    expect(activities.some((row) => row.action === "issue.monitor_rearmed_after_run")).toBe(false);
+  });
+});
