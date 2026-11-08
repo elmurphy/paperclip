@@ -637,7 +637,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return notes;
     })();
 
-    const buildArgs = (sessionFile: string, userPrompt: string): string[] => {
+    const buildArgs = (sessionFile: string): string[] => {
       const args: string[] = [];
 
       // Use JSON mode for structured output with print mode (non-interactive)
@@ -657,9 +657,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       if (extraArgs.length > 0) args.push(...extraArgs);
 
-      // Add the user prompt as the last argument
-      args.push(userPrompt);
-
+      // The user prompt is delivered on stdin, never argv. A single argv entry
+      // is limited to MAX_ARG_STRLEN (128 KiB on Linux) and a long issue history
+      // pushed the prompt past it, failing the spawn with E2BIG (MUR-2425).
+      // `pi -p` reads piped stdin, so the prompt travels out of band.
       return args;
     };
 
@@ -700,7 +701,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionHandoffChars: sessionHandoffNote.length,
         heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
       };
-      const args = buildArgs(sessionFile, userPrompt);
+      const args = buildArgs(sessionFile);
       if (onMeta) {
         await onMeta({
           adapterType: "pi_local",
@@ -751,6 +752,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env: executionTargetIsRemote ? env : runtimeEnv,
+        // Keep the prompt off argv; both the local child process and the
+        // remote/sandbox transports forward this stdin payload (MUR-2425).
+        stdin: userPrompt,
         timeoutSec,
         graceSec,
         onSpawn,

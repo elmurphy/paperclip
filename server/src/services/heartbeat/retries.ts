@@ -23,6 +23,7 @@ import {
   desc,
   eq,
   inArray,
+  isNull,
   ne,
   notInArray,
   or,
@@ -43,6 +44,8 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
+import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
+import type { AuthorizationActor } from "../authorization.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -383,6 +386,141 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     applyRunDispatchPostCommitEffects,
   } = dependencies;
 
+  const ISSUE_MONITOR_REARM_DELAY_MS = 5 * 60 * 1000;
+
+  function readRunDate(value: unknown): Date | null {
+    if (typeof value !== "string" && typeof value !== "number" && !(value instanceof Date)) return null;
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  function readRunNumber(value: unknown): number | null {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+
+  function readMonitorRecoveryPolicy(
+    value: unknown,
+  ): "wake_owner" | "create_recovery_issue" | "escalate_to_board" | null {
+    return value === "wake_owner" ||
+      value === "create_recovery_issue" ||
+      value === "escalate_to_board"
+      ? value
+      : null;
+  }
+
+  /**
+   * MUR-2425: consuming an issue monitor clears `monitorNextCheckAt` and strips
+   * the monitor policy from the issue. If the run that monitor woke then fails
+   * hard enough to exhaust its bounded retry budget, nothing is left to wake
+   * the assignee again: the task goes dark. Re-arm the same monitor once for
+   * the near future so the work retries under the monitor's own attempt and
+   * timeout bounds. Only monitor-source runs on still-assigned, still-active
+   * issues qualify; every other exhausted run is left untouched.
+   */
+  async function rearmIssueMonitorAfterExhaustedMonitorRun(
+    run: typeof heartbeatRuns.$inferSelect,
+    now: Date,
+  ): Promise<{ outcome: "rearmed" | "skipped"; reason?: string }> {
+    const contextSnapshot = parseObject(run.contextSnapshot);
+    if (contextSnapshot.source !== "issue.monitor") {
+      return { outcome: "skipped", reason: "not_monitor_source" };
+    }
+    if (run.scopeKind !== "issue" || !run.issueId) {
+      return { outcome: "skipped", reason: "not_issue_scoped" };
+    }
+    const [issue] = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, run.issueId), eq(issues.companyId, run.companyId)))
+      .limit(1);
+    if (!issue) return { outcome: "skipped", reason: "issue_missing" };
+    // A monitor the issue already carries (or that someone re-armed) owns the
+    // next action; never stack a second one on top of it.
+    if (issue.monitorNextCheckAt !== null) {
+      return { outcome: "skipped", reason: "monitor_already_scheduled" };
+    }
+    // The issue moved on while the failed run was settling: do nothing.
+    if (issue.assigneeAgentId !== run.agentId || issue.assigneeUserId) {
+      return { outcome: "skipped", reason: "assignee_changed" };
+    }
+    if (issue.status !== "in_progress" && issue.status !== "in_review") {
+      return { outcome: "skipped", reason: "status_changed" };
+    }
+    const attemptCount = readRunNumber(contextSnapshot.monitorAttemptCount);
+    const maxAttempts = readRunNumber(contextSnapshot.maxAttempts);
+    if (maxAttempts !== null && (attemptCount ?? 0) >= maxAttempts) {
+      return { outcome: "skipped", reason: "monitor_attempts_exhausted" };
+    }
+    const timeoutAt = readRunDate(contextSnapshot.timeoutAt);
+    const nextCheckAt = new Date(now.getTime() + ISSUE_MONITOR_REARM_DELAY_MS);
+    if (timeoutAt && (now.getTime() >= timeoutAt.getTime() || nextCheckAt.getTime() >= timeoutAt.getTime())) {
+      return { outcome: "skipped", reason: "monitor_timed_out" };
+    }
+    const serviceName = readNonEmptyString(contextSnapshot.serviceName);
+    const monitorNotes = readNonEmptyString(contextSnapshot.monitorNotes);
+    const recoveryPolicy = readMonitorRecoveryPolicy(contextSnapshot.recoveryPolicy);
+    const monitor = {
+      nextCheckAt: nextCheckAt.toISOString(),
+      // The monitor-set helper types notes as a string; policy normalization
+      // maps an empty string back to null.
+      notes: monitorNotes ? monitorNotes.slice(0, 500) : "",
+      kind: "external_service" as const,
+      serviceName,
+      externalRef: null,
+      timeoutAt: timeoutAt ? timeoutAt.toISOString() : null,
+      maxAttempts,
+      recoveryPolicy,
+    };
+    // Reuse the service's monitor-set path (the same one the issue PATCH and
+    // native task-tool routes use) instead of writing policy columns by hand.
+    const actor: AuthorizationActor = {
+      type: "agent",
+      agentId: run.agentId,
+      companyId: run.companyId,
+      runId: run.id,
+    };
+    let patch: ReturnType<typeof prepareIssueMonitorUpdate>;
+    try {
+      patch = prepareIssueMonitorUpdate(issue, monitor, actor, now);
+    } catch (error) {
+      logger.warn(
+        { err: error, runId: run.id, issueId: issue.id },
+        "failed to prepare issue monitor re-arm after exhausted monitor run",
+      );
+      return { outcome: "skipped", reason: "invalid_monitor_state" };
+    }
+    const rearmed = await db
+      .update(issues)
+      .set({ ...patch, updatedAt: now })
+      .where(and(eq(issues.id, issue.id), isNull(issues.monitorNextCheckAt)))
+      .returning({ id: issues.id, monitorNextCheckAt: issues.monitorNextCheckAt });
+    if (rearmed.length === 0 || !rearmed[0].monitorNextCheckAt) {
+      return { outcome: "skipped", reason: "monitor_replaced_concurrently" };
+    }
+    await logActivity(db, {
+      companyId: run.companyId,
+      actorType: "system",
+      actorId: "heartbeat",
+      agentId: run.agentId,
+      runId: run.id,
+      action: "issue.monitor_rearmed_after_failed_run",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier,
+        runId: run.id,
+        nextCheckAt: rearmed[0].monitorNextCheckAt.toISOString(),
+        previousNextCheckAt: null,
+        attemptCount,
+        maxAttempts,
+        serviceName,
+        timeoutAt: monitor.timeoutAt,
+        notes: monitorNotes,
+      },
+    });
+    return { outcome: "rearmed" };
+  }
+
   async function scheduleBoundedRetryForRun(
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
@@ -491,6 +629,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           );
         });
       }
+      // A monitor-fire run that exhausts its retry budget leaves the issue with
+      // no monitor (the fire consumed it). Re-arm it so the task is not dark.
+      await rearmIssueMonitorAfterExhaustedMonitorRun(run, now).catch((error) => {
+        logger.warn(
+          { err: error, runId: run.id, issueId },
+          "failed to re-arm issue monitor after exhausted monitor run",
+        );
+      });
       return {
         outcome: "retry_exhausted" as const,
         attempt: nextAttempt,
