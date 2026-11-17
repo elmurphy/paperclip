@@ -3,7 +3,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { currentConversationCommentCondition } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
-import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { extractIssueReferenceIdentifiers } from "@paperclipai/shared";
 import {
@@ -71,6 +71,28 @@ const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_r
 
 type HeartbeatRunRow = typeof heartbeatRuns.$inferSelect;
 type IssueRow = typeof issues.$inferSelect;
+
+/** True when a deferred wake for this issue belongs to an agent other than `agentId`. */
+async function hasDeferredWakeForOtherAgent(
+  executor: Pick<Db, "select">,
+  companyId: string,
+  issueId: string,
+  agentId: string,
+): Promise<boolean> {
+  const [row] = await executor
+    .select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+        ne(agentWakeupRequests.agentId, agentId),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
@@ -1116,7 +1138,17 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         };
         const preDrain = decidePreDrain(preDrainFacts);
 
-        if (preDrain.kind === "released") {
+        // An acknowledged reassignment stop retains the outgoing owner's
+        // receipts, but a wake parked for another agent (a review participant,
+        // the new assignee) belongs to the successor and must still be drained.
+        const drainsHandoffWakes =
+          preDrain.kind === "released" &&
+          Boolean(issueRow) &&
+          preDrainFacts.executionRunIdMatchesRun &&
+          !preDrainFacts.legacyExecutionNeedsReconciliation &&
+          isAcknowledgedNativeReassignmentStop(run) &&
+          (await hasDeferredWakeForOtherAgent(tx, input.companyId, issueRow!.id, run.agentId));
+        if (preDrain.kind === "released" && !drainsHandoffWakes) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -1194,7 +1226,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
-        const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot, recoveryOnly };
+        const locked: LockedIssueExecution = {
+          primaryIssue: toIssueSnapshot(issueRow),
+          run: runSnapshot,
+          recoveryOnly,
+          ...(drainsHandoffWakes ? { reassignmentHandoff: true } : {}),
+        };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy

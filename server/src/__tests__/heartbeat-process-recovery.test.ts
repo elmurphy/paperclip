@@ -9798,6 +9798,90 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     ).not.toHaveProperty("modelProfile");
   });
 
+  describe("review participant that never ran", () => {
+    const staleAt = new Date("2026-03-19T00:00:00.000Z");
+
+    async function seedNeverRanReviewer(input: { deferredWake: boolean; issueUpdatedAt: Date }) {
+      const fixture = await seedInReviewParticipantRunFixture();
+      const { companyId, agentId, runId, wakeupRequestId, issueId } = fixture;
+      await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+        .where(eq(issues.id, issueId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId));
+      if (input.deferredWake) {
+        await db.insert(agentWakeupRequests).values({
+          companyId, agentId, source: "assignment", triggerDetail: "system",
+          reason: "execution_review_requested", payload: { issueId },
+          status: "deferred_issue_execution", requestedAt: staleAt, updatedAt: staleAt,
+        });
+      }
+      await db.update(issues).set({ updatedAt: input.issueUpdatedAt }).where(eq(issues.id, issueId));
+      return fixture;
+    }
+
+    it("requeues the reviewer when its wake was left deferred and the issue is stale", async () => {
+      const { agentId, issueId, stageId } = await seedNeverRanReviewer({ deferredWake: true, issueUpdatedAt: staleAt });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.reviewParticipantRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(runs).toHaveLength(1);
+      expect(runs[0].contextSnapshot).toMatchObject({
+        issueId,
+        wakeReason: "execution_review_participant_recovery",
+        retryReason: "execution_review_participant_recovery",
+        source: "issue.execution_review_recovery",
+        currentStageId: stageId,
+        currentStageType: "review",
+        reviewRecoveryInstruction: expect.stringContaining("never delivered"),
+      });
+      expect(runs[0].retryOfRunId).toBeNull();
+      await waitForRunToSettle(heartbeat, runs[0].id);
+    });
+
+    it("requeues the reviewer when its wake was recorded as skipped and no wake is parked", async () => {
+      const { agentId, issueId } = await seedNeverRanReviewer({ deferredWake: false, issueUpdatedAt: staleAt });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.reviewParticipantRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(runs).toHaveLength(1);
+      await waitForRunToSettle(heartbeat, runs[0].id);
+    });
+
+    it("leaves a freshly handed-over review alone", async () => {
+      const { agentId } = await seedNeverRanReviewer({ deferredWake: true, issueUpdatedAt: new Date() });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.reviewParticipantRequeued).toBe(0);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+    });
+
+    it("does not treat a stale deferred wake as abandoned while another agent still runs on the issue", async () => {
+      const { companyId, issueId, agentId } = await seedNeverRanReviewer({ deferredWake: true, issueUpdatedAt: staleAt });
+      const workerId = randomUUID();
+      await db.insert(agents).values({
+        id: workerId, companyId, name: "Worker", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId, agentId: workerId, invocationSource: "automation",
+        triggerDetail: "system", status: "running", contextSnapshot: { issueId }, updatedAt: new Date(),
+      });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.reviewParticipantRequeued).toBe(0);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+    });
+  });
+
   it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();

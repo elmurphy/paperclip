@@ -2,6 +2,7 @@ import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
+import { shouldKeepActorRunOnReviewHandoff } from "../services/review-handoff-run-stop.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
@@ -14034,7 +14035,25 @@ export function issueRoutes(
           issueId: existing.id,
           agentId: existing.assigneeAgentId,
         });
-        const runToStopForReassignment = await resolveActiveIssueRun(existing);
+        const activeRunForReassignment = await resolveActiveIssueRun(existing);
+        // A worker handing its issue to a review stage keeps its own run: a
+        // cancelled run still holds its lease and would make the reviewer's
+        // wake be recorded as skipped. The run ends by itself after the handoff.
+        const runToStopForReassignment =
+          activeRunForReassignment &&
+          shouldKeepActorRunOnReviewHandoff({
+            actorAgentId: actor.agentId,
+            actorRunId: actor.runId,
+            existingAssigneeAgentId: existing.assigneeAgentId,
+            activeRunId: activeRunForReassignment.id,
+            nextStatus: updateFields.status,
+            workflowControlledAssignment: transition.workflowControlledAssignment,
+            nextExecutionStateStatus: (
+              transition.patch.executionState as { status?: unknown } | null | undefined
+            )?.status,
+          })
+            ? null
+            : activeRunForReassignment;
         if (runToStopForReassignment) {
           const cancelled = await heartbeat.cancelRun(
             runToStopForReassignment.id,

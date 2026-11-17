@@ -346,6 +346,35 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
 
+  it("drains a reviewer's deferred wake on an acknowledged handoff and keeps the old owner's receipt", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const reviewerId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: reviewerId, status: "in_review" });
+    const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, resultJson: {
+      reassignmentStopRequested: true,
+      nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
+        scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+        intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
+    } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const outgoingWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+    const reviewerWakeId = await seedDeferredWake({ companyId, agentId: reviewerId, issueId });
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    let locked: Parameters<Parameters<typeof adapter.withIssueExecutionLock>[1]>[0] | null = null;
+    await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async (lockedExecution) => {
+      locked = lockedExecution;
+      return { outcome: { kind: "released" }, postCommitEffects: [] };
+    });
+    expect(locked).toMatchObject({ reassignmentHandoff: true, primaryIssue: { id: issueId } });
+    const status = async (id: string) =>
+      (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0].status;
+    expect(await status(outgoingWakeId)).toBe("deferred_issue_execution");
+    expect(await status(reviewerWakeId)).toBe("deferred_issue_execution");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
+  });
+
   it.each(["in_progress", "blocked"])("preserves recovery ownership and queued messages when a native task fails from %s", async (status) => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });

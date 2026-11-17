@@ -224,6 +224,55 @@ describe("releaseIssueExecution", () => {
     expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
   });
 
+  describe("acknowledged reassignment stop", () => {
+    const reviewer = wakeCandidate({
+      id: "wake-reviewer", agentId: "reviewer", reason: "execution_review_requested",
+      wakeReason: "execution_review_requested", source: "assignment", requestedByActorType: "agent",
+    });
+    const outgoing = wakeCandidate({ id: "wake-outgoing", agentId: RUN.agentId });
+    const handoffLock = (transaction: WakeQueueTransaction): IssueLockWriter => ({
+      withIssueExecutionLock: vi.fn(async (_input, fn) => {
+        const result = await fn(
+          { primaryIssue: { ...ISSUE, status: "in_review", assigneeAgentId: "reviewer" }, run: { ...RUN, status: "cancelled" }, reassignmentHandoff: true },
+          { host: createFakeHost(), transaction },
+        );
+        return { ...result, run: RUN };
+      }),
+    });
+    const queueFor = (...wakes: DeferredWakeCandidate[]) => {
+      const queue = [...wakes];
+      return vi.fn(async (input: { excludedWakeIds?: string[] }) => {
+        const index = queue.findIndex((wake) => !input.excludedWakeIds?.includes(wake.id));
+        return index === -1 ? null : queue.splice(index, 1)[0]!;
+      });
+    };
+
+    it("promotes the reviewer's deferred wake and leaves the outgoing owner's receipt deferred", async () => {
+      const transaction = createFakeTransaction({
+        findNextDeferredWake: queueFor(outgoing, reviewer),
+        findInvokableAgent: vi.fn(async () => ({ ...AGENT, id: "reviewer" })),
+      });
+      const release = createReleaseIssueExecution({ issueLock: handoffLock(transaction), recovery: createFakeRecovery() });
+      const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+      expect(result.outcome.kind).toBe("promoted");
+      expect(transaction.finalizePromotedWake).toHaveBeenCalledWith(expect.objectContaining({ wakeId: reviewer.id }));
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalledWith(expect.objectContaining({ wakeId: outgoing.id }));
+    });
+
+    it("never restarts or escalates the outgoing owner once only its own receipts remain", async () => {
+      const transaction = createFakeTransaction({ findNextDeferredWake: queueFor(outgoing) });
+      const recovery = createFakeRecovery();
+      const release = createReleaseIssueExecution({ issueLock: handoffLock(transaction), recovery });
+      const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+      expect(result).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
+      expect(recovery.escalateStrandedAssignedIssue).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(["done", "in_progress"])("does not promote a former assignee's saved instruction after handoff (%s)", async (status) => {
     const queuedCommentIds = ["saved-user-direction"];
     const queue = [wakeCandidate({

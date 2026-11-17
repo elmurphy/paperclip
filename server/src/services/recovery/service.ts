@@ -142,6 +142,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { isReviewWaitStale, staleDeferredWakeCutoff } from "./stale-review-wait.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairDelayMs,
@@ -1074,7 +1075,16 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     agentId?: string | null,
+    opts?: {
+      /**
+       * Deferred wakes requested at or before this instant do not count as a
+       * live path, unless some agent still has a run on the issue (that run's
+       * release drains them).
+       */
+      ignoreDeferredWakesRequestedBefore?: Date;
+    },
   ) {
+    const staleCutoff = opts?.ignoreDeferredWakesRequestedBefore ?? null;
     const [run, deferredWake, nativeRecovery] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
@@ -1100,6 +1110,9 @@ export function recoveryService(
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
+            staleCutoff
+              ? gt(agentWakeupRequests.requestedAt, staleCutoff)
+              : sql`true`,
           ),
         )
         .limit(1)
@@ -1132,7 +1145,24 @@ export function recoveryService(
         .then((rows) => rows[0] ?? null),
     ]);
 
-    return Boolean(run || deferredWake || nativeRecovery);
+    if (run || deferredWake || nativeRecovery) return true;
+    if (!staleCutoff) return false;
+    // A stale deferred wake is only abandoned when no agent still holds a run
+    // on the issue; that run's release is what promotes the wake.
+    const [anyAgentRun] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [
+            ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
+          ]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      )
+      .limit(1);
+    return Boolean(anyAgentRun);
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -4538,11 +4568,17 @@ export function recoveryService(
         continue;
       }
 
+      const reviewWaitStale =
+        issue.status === "in_review" &&
+        isReviewWaitStale(issue.updatedAt, new Date());
       if (
         await hasActiveExecutionPath(
           issue.companyId,
           issue.id,
           issue.status === "in_review" ? agentId : null,
+          reviewWaitStale
+            ? { ignoreDeferredWakesRequestedBefore: staleDeferredWakeCutoff(new Date()) }
+            : undefined,
         )
       ) {
         result.skipped += 1;
@@ -4953,6 +4989,37 @@ export function recoveryService(
             });
             if (updated) {
               result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
+          } else if (
+            !participantLatestRun &&
+            reviewWaitStale &&
+            !(await hasQueuedIssueWake(
+              issue.companyId,
+              issue.id,
+              participantAgentId,
+            )) &&
+            !(await isInvocationBudgetBlocked(issue, participantAgentId))
+          ) {
+            // The reviewer was handed this stage but never ran, and no run or
+            // live wake is on its way. Its wake was dropped; deliver it again.
+            const queued = await enqueueStrandedIssueRecovery({
+              issueId: issue.id,
+              agentId: participantAgentId,
+              reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+              retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+              source: "issue.execution_review_recovery",
+              extraContext: {
+                currentStageId: pendingExecutionState.currentStageId ?? null,
+                currentStageType: pendingExecutionState.currentStageType ?? null,
+                reviewRecoveryInstruction:
+                  "This execution-review stage was handed to you but your wake was never delivered. Review the work now and submit the decision, or mark the issue blocked with the exact unblock action.",
+              },
+            });
+            if (queued) {
+              result.reviewParticipantRequeued += 1;
               result.issueIds.push(issue.id);
             } else {
               result.skipped += 1;

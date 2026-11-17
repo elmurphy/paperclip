@@ -14,6 +14,12 @@ export type { InvokableAgentSnapshot, IssueSnapshot, ReleaseRecoveryBlockedNotic
 export type LockedIssueExecution = {
   /** Plan bounded recovery without draining messages while the finishing owner cleans up. */
   recoveryOnly?: boolean;
+  /**
+   * The finishing run was stopped for an intentional reassignment. Drain only
+   * the wakes that belong to other agents (the successor, a reviewer); the
+   * outgoing owner's own deferred work and recovery stay untouched.
+   */
+  reassignmentHandoff?: boolean;
   primaryIssue: IssueSnapshot;
   run: RunSnapshot;
 };
