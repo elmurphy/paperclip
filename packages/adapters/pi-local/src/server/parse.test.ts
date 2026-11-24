@@ -297,3 +297,68 @@ describe("Pi price availability", () => {
     expect(parsePiJsonl(JSON.stringify(event)).usage.costUsd).toBe(0);
   });
 });
+
+describe("MUR-3814: run completes only on the final agent_end", () => {
+  it("marks the run complete on an agent_end without willRetry (Pi 0.74.0 shape)", () => {
+    const stdout = [
+      JSON.stringify({ type: "agent_start" }),
+      JSON.stringify({ type: "agent_end", messages: [] }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.sawAgentEnd).toBe(true);
+  });
+
+  it("marks the run complete on an agent_end with willRetry false", () => {
+    const stdout = [
+      JSON.stringify({ type: "agent_end", willRetry: false, messages: [] }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.sawAgentEnd).toBe(true);
+  });
+
+  it("does not mark the run complete on an agent_end with willRetry true", () => {
+    const stdout = [
+      JSON.stringify({ type: "agent_start" }),
+      JSON.stringify({ type: "agent_end", willRetry: true, messages: [] }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.sawAgentEnd).toBe(false);
+  });
+
+  it("marks the run complete on the final agent_end and keeps its final message", () => {
+    const stdout = [
+      JSON.stringify({ type: "agent_start" }),
+      JSON.stringify({
+        type: "agent_end",
+        willRetry: true,
+        messages: [{ role: "assistant", content: "intermediate attempt text" }],
+      }),
+      JSON.stringify({
+        type: "agent_end",
+        willRetry: false,
+        messages: [{ role: "assistant", content: [{ type: "text", text: "final answer" }] }],
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.sawAgentEnd).toBe(true);
+    expect(parsed.finalMessage).toBe("final answer");
+  });
+
+  it("does not count usage carried on message_update events", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "message_update",
+        usage: { inputTokens: 999, outputTokens: 999, cachedInputTokens: 999 },
+        assistantMessageEvent: { type: "text_delta", delta: "partial" },
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.messages).toContain("partial");
+    expect(parsed.usage).toEqual({ inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, costUsd: null });
+  });
+});

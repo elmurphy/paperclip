@@ -92,7 +92,9 @@ export function createPiJsonlParser() {
       }
 
       if (eventType === "agent_end") {
-        result.sawAgentEnd = true;
+        // Fork: MUR-3811: Pi 1.x emits agent_end with willRetry: true when retry, overflow
+        // recovery or compaction continues the same run; only the final agent_end completes it.
+        if (event.willRetry !== true) result.sawAgentEnd = true;
         const messages = event.messages as Array<Record<string, unknown>> | undefined;
         if (messages && messages.length > 0) {
           const lastMessage = messages[messages.length - 1];
