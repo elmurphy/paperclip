@@ -94,6 +94,37 @@ export async function preparePiMcpBridge(input: PreparePiMcpBridgeInput): Promis
   return prepareMcpBridge(input.servers, { tmpRoot: input.tmpRoot });
 }
 
+/** Result of the MUR-3791 (slice D2) `--tools` policy. */
+export interface PiToolAllowlistPolicy {
+  /** Args after the policy: the first `--tools <value>` pair removed iff `bridgeActive`. */
+  args: string[];
+  /** Exact value for env `PAPERCLIP_PI_BUILTIN_TOOLS`; `null` when it must not be set. */
+  builtinTools: string | null;
+}
+
+/**
+ * MUR-3791 (slice D2) tool policy. Pi's `--tools <list>` flag is an allowlist
+ * across built-in AND extension tools, so with the MCP bridge active it would
+ * hide every bridged tool (`mcp_<server>_<tool>`, names unknown before the
+ * run). Contract with slice D1: when the bridge is active, the first
+ * `--tools <value>` pair is removed from argv and the exact same value is
+ * returned for env `PAPERCLIP_PI_BUILTIN_TOOLS` so the bridge extension can
+ * re-activate the built-in tools. When the bridge is NOT active the args are
+ * returned untouched and the env value is `null`, keeping argv and env
+ * byte-identical to the pre-bridge adapter. A `--tools` flag without a value
+ * (or absent entirely) is left alone and sets no env. Pure: never mutates the
+ * caller's array.
+ */
+export function applyMcpBridgeToolPolicy(args: readonly string[], bridgeActive: boolean): PiToolAllowlistPolicy {
+  const copy = [...args];
+  if (!bridgeActive) return { args: copy, builtinTools: null };
+  const index = copy.indexOf("--tools");
+  if (index === -1 || index + 1 >= copy.length) return { args: copy, builtinTools: null };
+  const value = copy[index + 1];
+  copy.splice(index, 2);
+  return { args: copy, builtinTools: value };
+}
+
 /**
  * Replace every server token, and any `Bearer <token>` occurrence, with
  * `[redacted]`. Applied to child stdout/stderr forwarded to the run log so a

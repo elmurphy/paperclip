@@ -59,7 +59,7 @@ import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./pa
 import { compactPiLogLine } from "./compact-log-line.js";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
-import { preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js"; // Fork: MUR-3791 — Paperclip MCP bridge wiring.
+import { applyMcpBridgeToolPolicy, preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js"; // Fork: MUR-3791 — Paperclip MCP bridge wiring.
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -718,7 +718,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionHandoffChars: sessionHandoffNote.length,
         heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
       };
-      const args = buildArgs(sessionFile);
+      // Fork: MUR-3791 (slice D2) — Pi's `--tools` flag is an allowlist across
+      // built-in AND extension tools, so with the bridge active it would hide
+      // every bridged tool (`mcp_<server>_<tool>`, names unknown before the
+      // run). With the bridge active the pair moves from argv to env
+      // `PAPERCLIP_PI_BUILTIN_TOOLS` (the bridge extension re-activates the
+      // built-ins); with no bridge argv and env stay byte-identical.
+      const toolPolicy = applyMcpBridgeToolPolicy(buildArgs(sessionFile), Boolean(mcpBridge));
+      if (toolPolicy.builtinTools) {
+        runtimeEnv.PAPERCLIP_PI_BUILTIN_TOOLS = toolPolicy.builtinTools;
+        loggedEnv = { ...loggedEnv, PAPERCLIP_PI_BUILTIN_TOOLS: toolPolicy.builtinTools };
+      }
+      const args = toolPolicy.args;
       if (onMeta) {
         await onMeta({
           adapterType: "pi_local",
