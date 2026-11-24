@@ -59,6 +59,7 @@ import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./pa
 import { compactPiLogLine } from "./compact-log-line.js";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
+import { preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js"; // Fork: MUR-3791 — Paperclip MCP bridge wiring.
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -637,6 +638,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return notes;
     })();
 
+    // Fork: MUR-3791 — Paperclip MCP bridge: governed connectors via a run-scoped config
+    // file (0700 dir / 0600 file). The Pi child only ever sees the file PATH.
+    const mcpBridgeServers = ctx.runtimeMcp?.getServers() ?? [];
+    const mcpBridgeExtensionPath = resolveBridgeExtensionPath(__moduleDir);
+    const mcpBridge = await preparePiMcpBridge({
+      servers: mcpBridgeServers,
+      isRemote: executionTargetIsRemote,
+      tmpRoot: process.env.PAPERCLIP_RUN_SCRATCH_DIR || os.tmpdir(),
+      extensionPath: mcpBridgeExtensionPath,
+      onLog,
+    });
+    if (mcpBridge) runtimeEnv.PAPERCLIP_MCP_BRIDGE_CONFIG = mcpBridge.configPath;
+    if (mcpBridge) loggedEnv = { ...loggedEnv, PAPERCLIP_MCP_BRIDGE_CONFIG: mcpBridge.configPath };
+
     const buildArgs = (sessionFile: string): string[] => {
       const args: string[] = [];
 
@@ -656,6 +671,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       args.push("--skill", remoteSkillsDir ?? PI_AGENT_SKILLS_DIR);
 
       if (extraArgs.length > 0) args.push(...extraArgs);
+      // Fork: MUR-3791 — load the Paperclip MCP bridge extension.
+      if (mcpBridge) args.push("-e", mcpBridgeExtensionPath);
 
       // The user prompt is delivered on stdin, never argv. A single argv entry
       // is limited to MAX_ARG_STRLEN (128 KiB on Linux) and a long issue history
@@ -721,7 +738,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const bufferedOnLog = async (stream: "stdout" | "stderr", chunk: string) => {
         if (stream === "stderr") {
           // Pass stderr through immediately (not JSONL)
-          await onLog(stream, chunk);
+          await onLog(stream, redactBridgeSecrets(chunk, mcpBridgeServers)); // Fork: MUR-3791 — never leak bridge tokens.
           return;
         }
 
@@ -736,7 +753,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           if (line) {
             // MUR-1670: drop message/partial snapshots from message_update rows
             // before logging; accounting above still sees the raw stream.
-            await onLog(stream, compactPiLogLine(line) + "\n");
+            await onLog(stream, redactBridgeSecrets(compactPiLogLine(line) + "\n", mcpBridgeServers)); // Fork: MUR-3791 — never leak bridge tokens.
           }
         }
       };
@@ -767,7 +784,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       // Flush any remaining buffer content
       if (stdoutBuffer) {
-        await onLog("stdout", stdoutBuffer);
+        await onLog("stdout", redactBridgeSecrets(stdoutBuffer, mcpBridgeServers)); // Fork: MUR-3791 — never leak bridge tokens.
       }
 
       // Display output is capped by the process transport. Keep accounting
@@ -900,6 +917,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await providerStop.collectBeforeRestore();
       } finally {
         await Promise.all([
+          mcpBridge?.cleanup(), // Fork: MUR-3791 — remove the run-scoped bridge config on success, failure, timeout and abort.
           paperclipBridge?.stop(),
           restoreRemoteWorkspace?.(),
           localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
