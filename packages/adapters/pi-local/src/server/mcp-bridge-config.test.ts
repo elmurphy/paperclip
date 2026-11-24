@@ -94,7 +94,7 @@ vi.mock("./models.js", async () => {
 });
 
 import { execute } from "./execute.js";
-import { prepareMcpBridge, preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js";
+import { applyMcpBridgeToolPolicy, prepareMcpBridge, preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js";
 
 // MUR-3791 Slice B: execute.ts wiring + run-scoped config for the Paperclip MCP
 // bridge. Slice A ships the real extension; these tests stub its entry file
@@ -132,6 +132,29 @@ afterAll(async () => {
   // Remove only what this test created: the file, then the dir while empty.
   await rm(bridgeExtensionPath, { force: true }).catch(() => undefined);
   await rm(path.dirname(bridgeExtensionPath), { force: true }).catch(() => undefined);
+});
+
+// The adapter's runtime env inherits the parent process env, so a host that
+// itself runs under the MCP bridge (e.g. the Paperclip agent runtime) exports
+// PAPERCLIP_MCP_BRIDGE_CONFIG and it would leak into every spawned child env
+// in these tests. Strip the two bridge keys from the TEST process env for the
+// suite so "not set by the adapter" assertions are deterministic (MUR-3801).
+const BRIDGE_ENV_KEYS = ["PAPERCLIP_MCP_BRIDGE_CONFIG", "PAPERCLIP_PI_BUILTIN_TOOLS"];
+const savedBridgeEnv: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  for (const key of BRIDGE_ENV_KEYS) {
+    savedBridgeEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
+afterAll(() => {
+  for (const key of BRIDGE_ENV_KEYS) {
+    const saved = savedBridgeEnv[key];
+    if (saved === undefined) delete process.env[key];
+    else process.env[key] = saved;
+  }
 });
 
 afterEach(async () => {
@@ -467,6 +490,113 @@ describe("pi_local execute wiring (MUR-3791)", () => {
       }
       for (const value of Object.values(call[3].env)) {
         for (const server of BRIDGE_SERVERS) expect(value).not.toContain(server.token);
+      }
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+describe("applyMcpBridgeToolPolicy (MUR-3791 slice D2)", () => {
+  const BASE_ARGS = ["--mode", "json", "-p", "--tools", "read,bash,edit,write,grep,find,ls", "--session", "<session>"];
+  const WITHOUT_TOOLS = ["--mode", "json", "-p", "--session", "<session>"];
+
+  it("(a) bridge active: drops the --tools pair from argv and returns the exact value for env", () => {
+    const policy = applyMcpBridgeToolPolicy(BASE_ARGS, true);
+    expect(policy.args).toEqual(WITHOUT_TOOLS);
+    expect(policy.builtinTools).toBe("read,bash,edit,write,grep,find,ls");
+  });
+
+  it("(b) bridge inactive: args byte-identical and no env value", () => {
+    const policy = applyMcpBridgeToolPolicy(BASE_ARGS, false);
+    expect(policy.args).toEqual(BASE_ARGS);
+    expect(policy.builtinTools).toBeNull();
+  });
+
+  it("(c) no --tools in the original args: args unchanged, no env value", () => {
+    const policy = applyMcpBridgeToolPolicy(WITHOUT_TOOLS, true);
+    expect(policy.args).toEqual(WITHOUT_TOOLS);
+    expect(policy.builtinTools).toBeNull();
+  });
+
+  it("a dangling --tools without a value is left alone and sets no env", () => {
+    const args = ["--mode", "json", "--tools"];
+    const policy = applyMcpBridgeToolPolicy(args, true);
+    expect(policy.args).toEqual(args);
+    expect(policy.builtinTools).toBeNull();
+  });
+
+  it("never mutates the caller's array", () => {
+    const original = [...BASE_ARGS];
+    applyMcpBridgeToolPolicy(BASE_ARGS, true);
+    expect(BASE_ARGS).toEqual(original);
+  });
+});
+
+describe("pi_local execute --tools policy (MUR-3791 slice D2)", () => {
+  const BUILTIN_TOOLS = "read,bash,edit,write,grep,find,ls";
+
+  it("(a) bridge active: argv drops --tools, env carries PAPERCLIP_PI_BUILTIN_TOOLS, -e kept", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-mcp-ws-"));
+    try {
+      const metas = await runLocalExecute({ runId: "run-d2-bridge", workspaceDir, servers: BRIDGE_SERVERS });
+
+      const call = spawnCall(0);
+      const argv = call[2];
+      expect(argv).not.toContain("--tools");
+      expect(argv.join("\n")).not.toContain(BUILTIN_TOOLS);
+      // Slice B wiring stays intact: the extension is still loaded via -e.
+      const extensionIndex = argv.indexOf("-e");
+      expect(extensionIndex).toBeGreaterThanOrEqual(0);
+      expect(argv[extensionIndex + 1]).toBe(bridgeExtensionPath);
+      // Contract with slice D1: the exact value `--tools` would have carried.
+      expect(call[3].env.PAPERCLIP_PI_BUILTIN_TOOLS).toBe(BUILTIN_TOOLS);
+      expect(call[3].env.PAPERCLIP_MCP_BRIDGE_CONFIG).toBeTypeOf("string");
+
+      // onMeta reports the final argv and the env actually handed to the child.
+      expect(metas).toHaveLength(1);
+      const commandArgs = metas[0].commandArgs as string[];
+      expect(commandArgs).not.toContain("--tools");
+      const loggedEnv = metas[0].env as Record<string, string>;
+      expect(loggedEnv.PAPERCLIP_PI_BUILTIN_TOOLS).toBe(BUILTIN_TOOLS);
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it("(b) bridge inactive: argv identical to a baseline run incl. --tools, env has no PAPERCLIP_PI_BUILTIN_TOOLS", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-mcp-ws-"));
+    try {
+      await runLocalExecute({ runId: "run-d2-baseline", workspaceDir });
+      await runLocalExecute({ runId: "run-d2-zero", workspaceDir, servers: [] });
+
+      const baseline = spawnCall(0);
+      const zeroServers = spawnCall(1);
+      expect(normalizeSessionArgv(baseline[2])).toEqual(normalizeSessionArgv(zeroServers[2]));
+      for (const call of [baseline, zeroServers]) {
+        const toolsIndex = call[2].indexOf("--tools");
+        expect(toolsIndex).toBeGreaterThanOrEqual(0);
+        expect(call[2][toolsIndex + 1]).toBe(BUILTIN_TOOLS);
+        expect(Object.keys(call[3].env)).not.toContain("PAPERCLIP_PI_BUILTIN_TOOLS");
+        expect(Object.keys(call[3].env)).not.toContain("PAPERCLIP_MCP_BRIDGE_CONFIG");
+      }
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it("(d) bridge active: no token in argv or env, and the tools list carries none", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-mcp-ws-"));
+    try {
+      await runLocalExecute({ runId: "run-d2-secrets", workspaceDir, servers: BRIDGE_SERVERS });
+
+      const call = spawnCall(0);
+      for (const arg of call[2]) {
+        for (const server of BRIDGE_SERVERS) expect(arg).not.toContain(server.token);
+      }
+      for (const [key, value] of Object.entries(call[3].env)) {
+        for (const server of BRIDGE_SERVERS) expect(value).not.toContain(server.token);
+        if (key === "PAPERCLIP_PI_BUILTIN_TOOLS") expect(value).toBe(BUILTIN_TOOLS);
       }
     } finally {
       await rm(workspaceDir, { recursive: true, force: true }).catch(() => undefined);

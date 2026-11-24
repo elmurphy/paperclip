@@ -13,6 +13,18 @@
  * duplicate server entry → register NOTHING, write exactly ONE stderr line
  * `[paperclip-mcp-bridge] <reason>`, and never throw out of the factory.
  *
+ * Built-in tool restoration (contract with slice D2, fixed): when the bridge is active,
+ * slice D2 drops pi's `--tools` allowlist (with `--tools`, pi drops every extension tool
+ * whose name is not on the list and an extension cannot bring it back) and sets
+ *   env PAPERCLIP_PI_BUILTIN_TOOLS = comma-separated built-in tool names the agent had
+ *     before (example `read,bash,edit,write,grep,find,ls`)
+ * — but without an allowlist pi activates only its default built-ins (read, bash, edit,
+ * write) plus new extension tools, leaving grep/find/ls inactive. This extension
+ * therefore registers a `session_start` handler that re-activates the listed names on
+ * top of the current active set: only names that exist as pi tools, never anything
+ * outside the env list; unset/empty env does nothing; an error reports exactly ONE
+ * stderr line and never throws out of the handler.
+ *
  * Governance guards:
  * - G1 (only gateway servers connect): the package is initialized with `globalConfigPath`
  *   pointed at a pid-unique path that never exists, so `~/.pi/agent/mcp.json` (shared by
@@ -85,6 +97,16 @@ const FAILURE_NOTIFY_RE = /^pi-mcp: (?:Failed to start|Lost connection to) (.+?)
 
 /** Matches `Bearer|Basic <token-ish>` like the package's own redactor. */
 const BEARER_PATTERN = /\b(bearer|basic)\s+[A-Za-z0-9\-._~+/=]{8,}/gi;
+
+/** Env var (contract with slice D2): comma-separated built-in tool names to re-activate. */
+const BUILTIN_TOOLS_ENV = "PAPERCLIP_PI_BUILTIN_TOOLS";
+
+/** Minimal pi tool-registry surface the restore handler needs (pi 0.74 ExtensionAPI). */
+interface BuiltinToolHost {
+  getAllTools(): Array<{ name: string }>;
+  getActiveTools(): string[];
+  setActiveTools(toolNames: string[]): void;
+}
 
 class BridgeConfigError extends Error {}
 
@@ -185,6 +207,28 @@ function emitBridgeFailureLine(
 }
 
 /**
+ * Body of the slice-D1 `session_start` handler: re-activate the built-in pi tools named
+ * in PAPERCLIP_PI_BUILTIN_TOOLS on top of the current active set. Unset/empty env (or no
+ * usable name in it) is a no-op; only names that exist as pi tools are activated and
+ * nothing outside the env list ever is; unknown names are silently dropped. Throws only
+ * so the registering catch can emit the contract stderr line.
+ */
+export function restoreBuiltinTools(
+  pi: BuiltinToolHost,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const wanted = (env[BUILTIN_TOOLS_ENV] ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  if (wanted.length === 0) return;
+  const all = new Set(pi.getAllTools().map((tool) => tool.name));
+  pi.setActiveTools([
+    ...new Set([...pi.getActiveTools(), ...wanted.filter((name) => all.has(name))]),
+  ]);
+}
+
+/**
  * Wrap an ExtensionContext for the package's handlers:
  * - answers the package's project-config trust gate with "untrusted" when the host pi does
  *   not provide `isProjectTrusted` itself (pi 0.74) — the package then skips
@@ -276,6 +320,25 @@ export default async function paperclipMcpBridge(pi: BridgeExtensionAPI): Promis
     // ENOENT to an empty config, so the shared ~/.pi/agent/mcp.json is never read (G1).
     await mod.default(wrappedPi, {
       globalConfigPath: join(tmpdir(), `.paperclip-mcp-bridge-no-global-${process.pid}.json`),
+    });
+
+    // Slice D1: with the `--tools` allowlist dropped (slice D2), pi activates only its
+    // default built-ins; re-add the PAPERCLIP_PI_BUILTIN_TOOLS names at session start.
+    // The structural index signature hides pi's real tool-registry methods from tsc; pi
+    // 0.74 provides them at runtime (ExtensionAPI.getActiveTools/getAllTools/
+    // setActiveTools). Failure: ONE stderr line, never thrown out of the handler.
+    wrappedPi.on("session_start", () => {
+      try {
+        restoreBuiltinTools(wrappedPi as unknown as BuiltinToolHost);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        report(
+          `could not restore built-in tools: ${redactBridgeSecrets(
+            detail,
+            servers.map((s) => s.token),
+          )}`,
+        );
+      }
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
