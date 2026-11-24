@@ -52,10 +52,12 @@
   },
   "dependencies": {
     "@paperclipai/adapter-utils": "workspace:*",
+    "pi-mcp-extension": "1.16.2",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "typebox": "1.4.2",
     "typescript": "^7.0.2"
   },
   "engines": {
