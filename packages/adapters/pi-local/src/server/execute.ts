@@ -60,6 +60,7 @@ import { compactPiLogLine } from "./compact-log-line.js";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
 import { applyMcpBridgeToolPolicy, preparePiMcpBridge, redactBridgeSecrets, resolveBridgeExtensionPath } from "./mcp-bridge-config.js"; // Fork: MUR-3791 — Paperclip MCP bridge wiring.
+import { applyBuiltinMcpToolPolicy, PI_OFFLINE_ENV, prepareBuiltinMcp } from "./mcp-builtin-config.js"; // Fork: MUR-3811 — Paperclip built-in Pi MCP wiring.
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -641,9 +642,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // Fork: MUR-3791 — Paperclip MCP bridge: governed connectors via a run-scoped config
     // file (0700 dir / 0600 file). The Pi child only ever sees the file PATH.
     const mcpBridgeServers = ctx.runtimeMcp?.getServers() ?? [];
+    // Fork: MUR-3811 — built-in Pi MCP mode switch. `env` receives the agent
+    // env config through `refreshPaperclipWorkspaceEnvForExecution` (see the
+    // call near the workspace refresh above), whose value filter guarantees a
+    // plain string here, so a plain compare is the accessor.
+    const piMcpBuiltin = env.PAPERCLIP_PI_MCP_MODE === "builtin";
     const mcpBridgeExtensionPath = resolveBridgeExtensionPath(__moduleDir);
     const mcpBridge = await preparePiMcpBridge({
-      servers: mcpBridgeServers,
+      // Fork: MUR-3811 — builtin mode never loads the bridge (mcpBridge stays
+      // null: no -e, no PAPERCLIP_MCP_BRIDGE_CONFIG, D2 policy inactive).
+      servers: piMcpBuiltin ? [] : mcpBridgeServers,
       isRemote: executionTargetIsRemote,
       tmpRoot: process.env.PAPERCLIP_RUN_SCRATCH_DIR || os.tmpdir(),
       extensionPath: mcpBridgeExtensionPath,
@@ -651,6 +659,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     });
     if (mcpBridge) runtimeEnv.PAPERCLIP_MCP_BRIDGE_CONFIG = mcpBridge.configPath;
     if (mcpBridge) loggedEnv = { ...loggedEnv, PAPERCLIP_MCP_BRIDGE_CONFIG: mcpBridge.configPath };
+
+    // Fork: MUR-3811 — built-in Pi MCP (Pi 1.6.0): governed connectors travel
+    // in a run-scoped PI_CODING_AGENT_DIR/mcp.json whose Authorization headers
+    // reference `${PAPERCLIP_MCP_TOKEN_<n>}` env placeholders, so tokens live
+    // only in the child env — never on disk, argv, logs or onMeta. The bridge
+    // path above stays byte-identical when the mode is unset/other.
+    let builtinMcp: Awaited<ReturnType<typeof prepareBuiltinMcp>> = null;
+    if (piMcpBuiltin) {
+      Object.assign(runtimeEnv, PI_OFFLINE_ENV);
+      loggedEnv = { ...loggedEnv, ...PI_OFFLINE_ENV };
+      if (executionTargetIsRemote && mcpBridgeServers.length > 0) {
+        await onLog("stderr", "[paperclip] built-in MCP skipped for remote execution; connectors disabled\n");
+      } else {
+        builtinMcp = await prepareBuiltinMcp({
+          servers: mcpBridgeServers,
+          tmpRoot: process.env.PAPERCLIP_RUN_SCRATCH_DIR || os.tmpdir(),
+          hostAgentDir: env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
+          managedAgentDir: preparedRuntimeConfig.agentConfigDir,
+        });
+        if (builtinMcp) {
+          Object.assign(runtimeEnv, builtinMcp.env);
+          loggedEnv = { ...loggedEnv, ...builtinMcp.loggedEnv };
+        }
+      }
+    }
 
     const buildArgs = (sessionFile: string): string[] => {
       const args: string[] = [];
@@ -729,7 +762,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runtimeEnv.PAPERCLIP_PI_BUILTIN_TOOLS = toolPolicy.builtinTools;
         loggedEnv = { ...loggedEnv, PAPERCLIP_PI_BUILTIN_TOOLS: toolPolicy.builtinTools };
       }
-      const args = toolPolicy.args;
+      const args = applyBuiltinMcpToolPolicy(toolPolicy.args, Boolean(builtinMcp)); // Fork: MUR-3811 — the --tools allowlist needs an mcp__* entry when built-in MCP is active.
       if (onMeta) {
         await onMeta({
           adapterType: "pi_local",
@@ -929,6 +962,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       } finally {
         await Promise.all([
           mcpBridge?.cleanup(), // Fork: MUR-3791 — remove the run-scoped bridge config on success, failure, timeout and abort.
+          builtinMcp?.cleanup(), // Fork: MUR-3811 — remove the run-scoped built-in MCP dir/file on success, failure, timeout and abort.
           paperclipBridge?.stop(),
           restoreRemoteWorkspace?.(),
           localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
